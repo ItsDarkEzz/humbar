@@ -40,12 +40,17 @@ enum HostResolver {
         for _ in 0..<12 {
             if let path = executablePath(pid), let range = path.range(of: ".app/") {
                 let bundlePath = String(path[..<range.lowerBound]) + ".app"
-                if let id = Bundle(path: bundlePath)?.bundleIdentifier { return id }
+                if isInstalledApp(bundlePath), let id = Bundle(path: bundlePath)?.bundleIdentifier { return id }
             }
             guard let parent = parentPID(pid), parent > 1 else { return nil }
             pid = parent
         }
         return nil
+    }
+
+    private static func isInstalledApp(_ path: String) -> Bool {
+        let roots = ["/Applications/", "/System/Applications/", NSHomeDirectory() + "/Applications/"]
+        return roots.contains { path.hasPrefix($0) }
     }
 
     private static func executablePath(_ pid: pid_t) -> String? {

@@ -227,6 +227,10 @@ enum Main {
             MainActor.assumeIsolated { Snapshots.render(to: URL(fileURLWithPath: arguments[flag + 1])) }
             return
         }
+        if let flag = arguments.firstIndex(of: "--host"), arguments.count > flag + 1, let pid = Int32(arguments[flag + 1]) {
+            print(HostResolver.appBundle(of: pid) ?? "none")
+            return
+        }
         if arguments.contains("--tokens") {
             for day in TokenLedger.shared.daily() { print(day.day.formatted(date: .numeric, time: .omitted), day.tokens) }
             return
