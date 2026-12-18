@@ -353,13 +353,15 @@ enum OpenCodeBridge {
 }
 
 @MainActor
-final class SettingsController {
+final class SettingsController: NSObject, NSWindowDelegate {
     static let shared = SettingsController()
     private var window: NSWindow?
+    private var closing = false
+    private static let ease = CAMediaTimingFunction(controlPoints: 0.2, 0.9, 0.25, 1)
 
     func capture(pane: String) {
         UserDefaults.standard.set(pane, forKey: "settings.debugPane")
-        window?.close()
+        window?.orderOut(nil)
         window = nil
         show()
         Task { @MainActor in
@@ -374,19 +376,70 @@ final class SettingsController {
 
     var onShow: (() -> Void)?
 
+    func prepare() {
+        guard window == nil else { return }
+        let window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 700, height: 500), styleMask: [.titled, .closable, .fullSizeContentView], backing: .buffered, defer: false)
+        window.title = "Настройки Isle"
+        window.titlebarAppearsTransparent = true
+        window.isReleasedWhenClosed = false
+        window.animationBehavior = .none
+        window.delegate = self
+        window.contentView = NSHostingView(rootView: SettingsView())
+        window.contentView?.layoutSubtreeIfNeeded()
+        window.center()
+        self.window = window
+    }
+
     func show() {
         onShow?()
-        if window == nil {
-            let window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 640, height: 440), styleMask: [.titled, .closable, .fullSizeContentView], backing: .buffered, defer: false)
-            window.title = "Настройки Isle"
-            window.titlebarAppearsTransparent = true
-            window.isReleasedWhenClosed = false
-            window.contentView = NSHostingView(rootView: SettingsView())
-            window.center()
-            self.window = window
+        prepare()
+        guard let window else { return }
+        if window.isVisible, !closing {
+            NSApp.activate(ignoringOtherApps: true)
+            window.makeKeyAndOrderFront(nil)
+            return
         }
+        Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(180))
+            self.present(window)
+        }
+    }
+
+    private var reduceMotion: Bool { NSWorkspace.shared.accessibilityDisplayShouldReduceMotion }
+
+    private func present(_ window: NSWindow) {
+        closing = false
+        let final = window.frame
+        window.alphaValue = 0
+        if !reduceMotion { window.setFrameOrigin(NSPoint(x: final.minX, y: final.minY + 28)) }
         NSApp.activate(ignoringOtherApps: true)
-        window?.makeKeyAndOrderFront(nil)
+        window.makeKeyAndOrderFront(nil)
+        NSAnimationContext.runAnimationGroup { context in
+            context.duration = reduceMotion ? 0.2 : 0.32
+            context.timingFunction = Self.ease
+            window.animator().alphaValue = 1
+            if !reduceMotion { window.animator().setFrameOrigin(final.origin) }
+        }
+    }
+
+    func windowShouldClose(_ sender: NSWindow) -> Bool {
+        guard !closing else { return false }
+        closing = true
+        let final = sender.frame
+        NSAnimationContext.runAnimationGroup { context in
+            context.duration = reduceMotion ? 0.16 : 0.22
+            context.timingFunction = CAMediaTimingFunction(name: .easeIn)
+            sender.animator().alphaValue = 0
+            if !reduceMotion { sender.animator().setFrameOrigin(NSPoint(x: final.minX, y: final.minY + 20)) }
+        } completionHandler: {
+            MainActor.assumeIsolated {
+                sender.orderOut(nil)
+                sender.setFrameOrigin(final.origin)
+                sender.alphaValue = 1
+                self.closing = false
+            }
+        }
+        return false
     }
 }
 
@@ -460,17 +513,22 @@ struct SettingsView: View {
             }
             .navigationSplitViewColumnWidth(200)
         } detail: {
-            Group {
-                switch pane ?? .island {
-                case .island: IslandPane()
-                case .alerts: AlertsPane()
-                case .music: MusicPane()
-                case .agents: AgentsPane()
-                case .shelf: ShelfPane()
-                case .timer: TimerPane()
-                case .system: SystemPane()
+            ZStack {
+                Group {
+                    switch pane ?? .island {
+                    case .island: IslandPane()
+                    case .alerts: AlertsPane()
+                    case .music: MusicPane()
+                    case .agents: AgentsPane()
+                    case .shelf: ShelfPane()
+                    case .timer: TimerPane()
+                    case .system: SystemPane()
+                    }
                 }
+                .id(pane)
+                .transition(.opacity)
             }
+            .animation(.easeInOut(duration: 0.2), value: pane)
             .formStyle(.grouped)
         }
         .frame(minWidth: 700, minHeight: 500)

@@ -215,6 +215,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func startServices() {
         applyPreferences()
+        Task { @MainActor in
+            try? await Task.sleep(for: .seconds(2))
+            SettingsController.shared.prepare()
+        }
         Shelf.prune(olderThan: Preferences.int("shelf.keepDays"))
         model.reloadShelf()
         Sections.clipboard.start(model: model)

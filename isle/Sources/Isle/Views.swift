@@ -114,6 +114,8 @@ struct IslandView: View {
             case .compact(let compact, let secondary):
                 CompactView(model: model, compact: compact, notchWidth: metrics.width, crowded: secondary != nil)
                     .environment(\.islandSecondary, secondary.map { AnyView(SecondaryGlyph(model: model, compact: $0)) })
+                    .id(compact.kind + (secondary?.kind ?? ""))
+                    .transition(.islandContent)
                     .frame(width: width, height: metrics.height)
             case .flash(let flash) where flash.isAlert:
                 AlertView(model: model, flash: flash)
@@ -228,6 +230,7 @@ struct Ring: View {
                 .stroke(color, style: StrokeStyle(lineWidth: line, lineCap: .round))
                 .rotationEffect(.degrees(-90))
                 .opacity(progress > 0.002 ? 1 : 0)
+                .animation(.smooth(duration: 0.5), value: progress)
         }
         .frame(width: size, height: size)
     }
@@ -247,7 +250,7 @@ struct CompactView: View {
             } trailing: {
                 if let since = model.screenRecordingSince {
                     TimelineView(.periodic(from: .now, by: 1)) { context in
-                        Text(clock(context.date.timeIntervalSince(since))).monospacedDigit()
+                        Text(clock(context.date.timeIntervalSince(since))).monospacedDigit().contentTransition(.numericText())
                     }
                 }
             }
@@ -258,7 +261,7 @@ struct CompactView: View {
                 Waveform(levels: Array(model.voiceLevels.suffix(8)), color: Palette.record, bar: 2.5, height: 14)
                 if let since = model.voiceSince {
                     TimelineView(.periodic(from: .now, by: 1)) { context in
-                        Text(clock(context.date.timeIntervalSince(since))).monospacedDigit()
+                        Text(clock(context.date.timeIntervalSince(since))).monospacedDigit().contentTransition(.numericText())
                     }
                 }
             }
@@ -267,7 +270,7 @@ struct CompactView: View {
                 ForEach(model.activeHosts.prefix(crowded ? 1 : 2), id: \.self) { host in
                     HostIcon(group: host, size: 18)
                 }
-                Text("\(count)").foregroundStyle(Palette.primary).monospacedDigit()
+                Text("\(count)").foregroundStyle(Palette.primary).monospacedDigit().contentTransition(.numericText())
             } trailing: {
                 Text("Ждёт ответа").foregroundStyle(Palette.accent)
             }
@@ -276,14 +279,14 @@ struct CompactView: View {
                 ForEach(model.activeHosts.prefix(crowded ? 1 : 2), id: \.self) { host in
                     HostIcon(group: host, size: 18)
                 }
-                Text("\(working)").foregroundStyle(Palette.primary).monospacedDigit()
+                Text("\(working)").foregroundStyle(Palette.primary).monospacedDigit().contentTransition(.numericText())
             } trailing: {
                 if let limit = model.usage.fiveHour {
                     Ring(progress: limit.percent / 100)
-                    Text("\(Int(limit.percent.rounded()))%").foregroundStyle(Palette.primary).monospacedDigit()
+                    Text("\(Int(limit.percent.rounded()))%").foregroundStyle(Palette.primary).monospacedDigit().contentTransition(.numericText())
                 } else if let start = model.oldestWorkingStart {
                     TimelineView(.periodic(from: .now, by: 1)) { context in
-                        Text(clock(context.date.timeIntervalSince(start))).foregroundStyle(Palette.primary).monospacedDigit()
+                        Text(clock(context.date.timeIntervalSince(start))).foregroundStyle(Palette.primary).monospacedDigit().contentTransition(.numericText())
                     }
                 }
             }
@@ -296,7 +299,7 @@ struct CompactView: View {
                         let left = timer.remaining(at: context.date)
                         HStack(spacing: 8) {
                             Ring(progress: left / timer.total, color: Palette.timer)
-                            Text(clock(left)).monospacedDigit()
+                            Text(clock(left)).monospacedDigit().contentTransition(.numericText())
                         }
                     }
                 }
@@ -308,7 +311,7 @@ struct CompactView: View {
                 switch model.awake {
                 case .until(let end, _):
                     TimelineView(.periodic(from: .now, by: 30)) { context in
-                        Text(KeepAwake.left(end.timeIntervalSince(context.date), short: true)).monospacedDigit()
+                        Text(KeepAwake.left(end.timeIntervalSince(context.date), short: true)).monospacedDigit().contentTransition(.numericText())
                     }
                 default:
                     Text("Всегда")
@@ -350,7 +353,7 @@ struct FlashView: View {
                 LevelBar(value: Double(value))
             case .charging(let percent):
                 Ring(progress: Double(percent) / 100)
-                Text("\(percent)%").foregroundStyle(Palette.primary).monospacedDigit()
+                Text("\(percent)%").foregroundStyle(Palette.primary).monospacedDigit().contentTransition(.numericText())
             case .agentDone:
                 Text("Готово").foregroundStyle(Palette.accent)
             default:
@@ -381,6 +384,15 @@ struct Artwork: View {
     let radius: CGFloat
 
     var body: some View {
+        ZStack {
+            content
+                .id(image.map { ObjectIdentifier($0) })
+                .transition(.opacity)
+        }
+        .animation(.easeInOut(duration: 0.35), value: image.map { ObjectIdentifier($0) })
+    }
+
+    private var content: some View {
         Group {
             if let image {
                 Image(nsImage: image).resizable().aspectRatio(contentMode: .fill)
@@ -486,7 +498,7 @@ private struct Header: View {
             Spacer(minLength: 12)
             VStack(alignment: .trailing, spacing: 2) {
                 Text(trailingCaption).font(.system(size: 11)).foregroundStyle(Palette.muted)
-                Text(trailing).font(.system(size: 15)).foregroundStyle(Palette.primary).monospacedDigit()
+                Text(trailing).font(.system(size: 15)).foregroundStyle(Palette.primary).monospacedDigit().contentTransition(.numericText())
             }
         }
         .lineLimit(1)
@@ -632,7 +644,7 @@ private struct QuestionsBody: View {
                     .fixedSize(horizontal: false, vertical: true)
                 Spacer(minLength: 12)
                 if questions.count > 1 {
-                    Text("\(index + 1) из \(questions.count)").font(.system(size: 11)).foregroundStyle(Palette.muted).monospacedDigit()
+                    Text("\(index + 1) из \(questions.count)").font(.system(size: 11)).foregroundStyle(Palette.muted).monospacedDigit().contentTransition(.numericText())
                 }
             }
             VStack(spacing: 8) {
@@ -759,6 +771,12 @@ private struct MusicCard: View {
     let music: NowPlaying?
 
     var body: some View {
+        card
+            .animation(.easeInOut(duration: 0.35), value: music?.title)
+            .animation(.easeInOut(duration: 0.35), value: music?.playing)
+    }
+
+    private var card: some View {
         HStack(spacing: 14) {
             Artwork(image: music?.artwork, size: 52, radius: 12)
                 .onTapGesture {
@@ -775,6 +793,7 @@ private struct MusicCard: View {
                 }
             VStack(alignment: .leading, spacing: 4) {
                 Text(music?.title ?? "Ничего не играет").font(.system(size: 14, weight: .medium)).foregroundStyle(Palette.primary)
+                    .contentTransition(.opacity)
                 Text(music.map { $0.artist.isEmpty ? AppIcon.name(of: $0.sourceBundleID) ?? "" : $0.artist } ?? "Музыка появится здесь")
                     .font(.system(size: 12)).foregroundStyle(Palette.secondary)
                 if let music {
@@ -786,7 +805,7 @@ private struct MusicCard: View {
                                          onSeek: music.duration > 0 ? { fraction in MediaWatcher.seek(to: fraction * music.duration) } : nil)
                             Text("-" + clock(max(0, music.duration - elapsed)))
                         }
-                        .font(.system(size: 10)).foregroundStyle(Palette.muted).monospacedDigit()
+                        .font(.system(size: 10)).foregroundStyle(Palette.muted).monospacedDigit().contentTransition(.numericText())
                     }
                 }
             }
@@ -864,7 +883,7 @@ private struct LimitsCard: View {
                         Text(usage.fiveHour.map { "\(Int($0.percent.rounded()))%" } ?? "нет данных")
                             .font(.system(size: usage.fiveHour == nil ? 15 : 34, weight: .regular))
                             .foregroundStyle(usage.fiveHour == nil ? Palette.secondary : Palette.primary)
-                            .monospacedDigit()
+                            .monospacedDigit().contentTransition(.numericText())
                         if let reset = usage.fiveHour?.resetsAt {
                             Text("сброс в \(reset.formatted(date: .omitted, time: .shortened))")
                                 .font(.system(size: 11)).foregroundStyle(Palette.muted)
@@ -875,7 +894,7 @@ private struct LimitsCard: View {
                 VStack(alignment: .trailing, spacing: 2) {
                     Text("Неделя").font(.system(size: 11)).foregroundStyle(Palette.muted)
                     Text(usage.week.map { "\(Int($0.percent.rounded()))%" } ?? "нет данных")
-                        .font(.system(size: 15)).foregroundStyle(usage.week == nil ? Palette.secondary : Palette.primary).monospacedDigit()
+                        .font(.system(size: 15)).foregroundStyle(usage.week == nil ? Palette.secondary : Palette.primary).monospacedDigit().contentTransition(.numericText())
                 }
             }
             DayChart(days: usage.days)
@@ -893,7 +912,7 @@ private struct DayChart: View {
         HStack {
             Text("Токены Claude Code по дням")
             Spacer(minLength: 8)
-            Text(days.isEmpty ? "Считаю" : "Сегодня \(compactCount(days.last?.tokens ?? 0))").monospacedDigit()
+            Text(days.isEmpty ? "Считаю" : "Сегодня \(compactCount(days.last?.tokens ?? 0))").monospacedDigit().contentTransition(.numericText())
         }
         .font(.system(size: 11))
         .foregroundStyle(Palette.muted)
@@ -956,7 +975,7 @@ private struct TimerRow: View {
                     HStack(spacing: 8) {
                         Ring(progress: timer.remaining(at: context.date) / timer.total, size: 20, line: 3)
                         Text(clock(timer.remaining(at: context.date)))
-                            .font(.system(size: 15)).foregroundStyle(Palette.primary).monospacedDigit()
+                            .font(.system(size: 15)).foregroundStyle(Palette.primary).monospacedDigit().contentTransition(.numericText())
                     }
                 }
                 Spacer(minLength: 0)
@@ -1094,12 +1113,14 @@ struct ShelfRow: View {
             }
         }
         .frame(height: 56)
+        .animation(.easeInOut(duration: 0.3), value: model.shelf)
     }
 
     private var items: some View {
         HStack(spacing: 8) {
             ForEach(model.shelf, id: \.self) { url in
                 ShelfItem(url: url, image: model.thumbnails[url]) { model.reloadShelf() }
+                    .transition(.opacity)
             }
         }
     }
@@ -1279,6 +1300,10 @@ private struct AgentsTab: View {
     }
 
     private var sessionsAndLimits: some View {
+        sessionsGrid.animation(.easeInOut(duration: 0.3), value: model.sessions.keys.sorted())
+    }
+
+    private var sessionsGrid: some View {
         HStack(alignment: .top, spacing: 32) {
             VStack(alignment: .leading, spacing: 16) {
                 ForEach(model.hostGroups, id: \.self) { group in
@@ -1330,7 +1355,7 @@ private struct AgentBlock: View {
                         Spacer(minLength: 8)
                         Text(state(session, now: context.date))
                             .foregroundStyle(session.phase == .waiting ? Palette.accent : Palette.secondary)
-                            .monospacedDigit()
+                            .monospacedDigit().contentTransition(.numericText())
                     }
                     .font(.system(size: 13))
                     .lineLimit(1)
@@ -1375,7 +1400,7 @@ private struct LimitMeter: View {
                 Text(window.map { "\(Int($0.percent.rounded()))%" } ?? "нет данных")
                     .font(.system(size: window == nil ? 15 : 28))
                     .foregroundStyle(window == nil ? Palette.secondary : Palette.primary)
-                    .monospacedDigit()
+                    .monospacedDigit().contentTransition(.numericText())
                 Spacer(minLength: 8)
                 Text(caption).font(.system(size: 11)).foregroundStyle(Palette.muted).lineLimit(1).fixedSize()
             }
@@ -1385,6 +1410,7 @@ private struct LimitMeter: View {
                     Capsule()
                         .fill(lead ? Palette.accent : Color.white.opacity(0.45))
                         .frame(width: proxy.size.width * min(1, (window?.percent ?? 0) / 100))
+                        .animation(.smooth(duration: 0.6), value: window?.percent)
                 }
             }
             .frame(height: 4)
@@ -1508,7 +1534,7 @@ private struct WeekStrip: View {
                     Text("\(calendar.component(.day, from: day))")
                         .font(.system(size: 17, weight: today ? .semibold : .regular))
                         .foregroundStyle(today ? Palette.record : (day < date ? Palette.muted : Palette.primary))
-                        .monospacedDigit()
+                        .monospacedDigit().contentTransition(.numericText())
                 }
                 .frame(maxWidth: .infinity)
             }
@@ -1526,7 +1552,7 @@ private struct EventRow: View {
                 .frame(width: 3, height: 34)
             VStack(alignment: .leading, spacing: 2) {
                 Text(event.title).font(.system(size: 13, weight: .medium)).foregroundStyle(Palette.primary)
-                Text(span).font(.system(size: 11)).foregroundStyle(Palette.muted).monospacedDigit()
+                Text(span).font(.system(size: 11)).foregroundStyle(Palette.muted).monospacedDigit().contentTransition(.numericText())
             }
             .lineLimit(1)
         }
@@ -1548,6 +1574,8 @@ private struct ClipboardTab: View {
         VStack(alignment: .leading, spacing: 8) {
             HStack {
                 Caption(text: copied == nil ? "Нажмите, чтобы скопировать снова" : "Скопировано")
+                    .contentTransition(.opacity)
+                    .animation(.easeInOut(duration: 0.25), value: copied)
                 if !model.clips.isEmpty {
                     TextAction(title: "Очистить") { model.clips.removeAll() }
                 }
@@ -1587,7 +1615,7 @@ private struct ClipboardTab: View {
                 Image(nsImage: image).resizable().aspectRatio(contentMode: .fit).frame(height: 32)
                     .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
                 Text(verbatim: "Картинка \(Int(image.size.width))×\(Int(image.size.height))")
-                    .font(.system(size: 12)).foregroundStyle(Palette.secondary).monospacedDigit()
+                    .font(.system(size: 12)).foregroundStyle(Palette.secondary).monospacedDigit().contentTransition(.numericText())
             }
         }
     }
@@ -1665,7 +1693,7 @@ private struct DeviceRow: View {
                         Text(parts[index].label).font(.system(size: 11)).foregroundStyle(Palette.muted)
                     }
                     Ring(progress: Double(parts[index].percent) / 100)
-                    Text("\(parts[index].percent)%").font(.system(size: 13)).foregroundStyle(Palette.secondary).monospacedDigit()
+                    Text("\(parts[index].percent)%").font(.system(size: 13)).foregroundStyle(Palette.secondary).monospacedDigit().contentTransition(.numericText())
                 }
             }
         }
@@ -1804,7 +1832,7 @@ private struct ControlsRow: View {
                         } label: {
                             Text("\(minutes)")
                                 .font(.system(size: 13, weight: .semibold))
-                                .monospacedDigit()
+                                .monospacedDigit().contentTransition(.numericText())
                                 .foregroundStyle(Palette.timer)
                                 .frame(width: 36, height: 36)
                                 .background(Circle().fill(Palette.timer.opacity(0.22)))
@@ -1825,7 +1853,7 @@ private struct ControlsRow: View {
     }
 
     private func status(_ text: String, color: Color) -> some View {
-        Text(text).font(.system(size: 15, weight: .medium)).foregroundStyle(color).monospacedDigit()
+        Text(text).font(.system(size: 15, weight: .medium)).foregroundStyle(color).monospacedDigit().contentTransition(.numericText())
     }
 }
 
@@ -1849,7 +1877,7 @@ private struct AwakeRow: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text("Экран не гаснет").font(.system(size: 13, weight: .medium)).foregroundStyle(Palette.primary)
                 TimelineView(.periodic(from: .now, by: 30)) { context in
-                    Text(detail(now: context.date)).font(.system(size: 11)).foregroundStyle(Palette.muted).monospacedDigit()
+                    Text(detail(now: context.date)).font(.system(size: 11)).foregroundStyle(Palette.muted).monospacedDigit().contentTransition(.numericText())
                 }
             }
             Spacer(minLength: 8)
@@ -2016,12 +2044,12 @@ struct AlertView: View {
                 ForEach(parts.indices, id: \.self) { index in
                     VStack(spacing: 4) {
                         Ring(progress: Double(parts[index]) / 100, size: 28, line: 3)
-                        Text("\(parts[index])%").font(.system(size: 11)).foregroundStyle(Palette.secondary).monospacedDigit()
+                        Text("\(parts[index])%").font(.system(size: 11)).foregroundStyle(Palette.secondary).monospacedDigit().contentTransition(.numericText())
                     }
                 }
             }
         case .lowBattery(let percent):
-            Text("\(percent)%").font(.system(size: 26, weight: .light)).foregroundStyle(Palette.record).monospacedDigit()
+            Text("\(percent)%").font(.system(size: 26, weight: .light)).foregroundStyle(Palette.record).monospacedDigit().contentTransition(.numericText())
         default:
             EmptyView()
         }
@@ -2096,5 +2124,19 @@ private struct SettingsGear: View {
         .onHover { hovering = $0 }
         .help("Настройки Isle")
         .animation(.easeOut(duration: 0.15), value: hovering)
+    }
+}
+
+extension Presentation.Compact {
+    var kind: String {
+        switch self {
+        case .agentsWaiting: return "waiting"
+        case .agents: return "agents"
+        case .screenRecording: return "screen"
+        case .voice: return "voice"
+        case .timer: return "timer"
+        case .music: return "music"
+        case .awake: return "awake"
+        }
     }
 }
