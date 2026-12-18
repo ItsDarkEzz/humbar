@@ -173,6 +173,7 @@ enum Presentation: Equatable {
         case agents(working: Int, waiting: Int)
         case timer
         case music
+        case awake
     }
 }
 
@@ -202,6 +203,9 @@ final class IslandModel: ObservableObject {
     @Published var voiceSince: Date?
     @Published var voiceLevels: [Float] = []
     @Published var notice: String?
+    @Published var awake: KeepAwake = .off {
+        didSet { AwakeAssertion.apply(awake) }
+    }
 
     private var flashTask: Task<Void, Never>?
 
@@ -218,6 +222,7 @@ final class IslandModel: ObservableObject {
         if timer != nil { return .compact(.timer) }
         if working > 0 { return .compact(.agents(working: working, waiting: 0)) }
         if music?.playing == true { return .compact(.music) }
+        if awake.isOn { return .compact(.awake) }
         return .notch
     }
 
@@ -319,6 +324,14 @@ final class IslandModel: ObservableObject {
                     }
                 }
             }
+        }
+    }
+
+    func keepAwake(hours: Int?) {
+        switch hours {
+        case nil: awake = .forever
+        case 0?: awake = .off
+        case let value?: awake = .until(Date().addingTimeInterval(TimeInterval(value * 3600)), hours: value)
         }
     }
 

@@ -264,6 +264,19 @@ struct CompactView: View {
                     }
                 }
             }
+        case .awake:
+            Sides(notchWidth: notchWidth) {
+                Image(systemName: "cup.and.saucer.fill").font(.system(size: 13, weight: .semibold))
+            } trailing: {
+                switch model.awake {
+                case .until(let end, _):
+                    TimelineView(.periodic(from: .now, by: 30)) { context in
+                        Text(KeepAwake.left(end.timeIntervalSince(context.date), short: true)).monospacedDigit()
+                    }
+                default:
+                    Text("Всегда")
+                }
+            }
         case .music:
             Sides(notchWidth: notchWidth) {
                 Artwork(image: model.music?.artwork, size: 20, radius: 5)
@@ -1553,6 +1566,7 @@ private struct DevicesTab: View {
             if let battery = model.battery {
                 DeviceRow(symbol: "laptopcomputer", name: "MacBook", note: battery.charging ? "заряжается" : (battery.onAC ? "от сети" : nil), parts: [("", battery.percent)])
             }
+            AwakeRow(model: model)
             ForEach(model.devices) { device in
                 DeviceRow(symbol: device.symbol, name: device.name, note: nil, parts: device.parts)
             }
@@ -1830,5 +1844,68 @@ private struct PressDimStyle: ButtonStyle {
         configuration.label
             .opacity(configuration.isPressed ? 0.55 : 1)
             .animation(configuration.isPressed ? nil : .easeOut(duration: 0.15), value: configuration.isPressed)
+    }
+}
+
+private struct AwakeRow: View {
+    @ObservedObject var model: IslandModel
+    @Namespace private var plate
+
+    private let options: [(title: String, hours: Int?)] = [("Выкл", 0), ("1 ч", 1), ("3 ч", 3), ("Всегда", nil)]
+
+    var body: some View {
+        HStack(spacing: 12) {
+            Image(systemName: "cup.and.saucer.fill").font(.system(size: 15)).foregroundStyle(Palette.primary).frame(width: 24)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Экран не гаснет").font(.system(size: 13, weight: .medium)).foregroundStyle(Palette.primary)
+                TimelineView(.periodic(from: .now, by: 30)) { context in
+                    Text(detail(now: context.date)).font(.system(size: 11)).foregroundStyle(Palette.muted).monospacedDigit()
+                }
+            }
+            Spacer(minLength: 8)
+            HStack(spacing: 2) {
+                ForEach(options.indices, id: \.self) { index in
+                    let option = options[index]
+                    let selected = isSelected(option.hours)
+                    Button {
+                        withAnimation(.spring(response: 0.35, dampingFraction: 1)) { model.keepAwake(hours: option.hours) }
+                    } label: {
+                        Text(option.title)
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(selected ? Palette.primary : Palette.muted)
+                            .padding(.horizontal, 10)
+                            .frame(height: 26)
+                            .background {
+                                if selected {
+                                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                        .fill(Color.white.opacity(0.16))
+                                        .matchedGeometryEffect(id: "awake", in: plate)
+                                }
+                            }
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(PressDimStyle())
+                }
+            }
+            .padding(2)
+            .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(Palette.surface))
+        }
+        .frame(height: 36)
+    }
+
+    private func isSelected(_ hours: Int?) -> Bool {
+        switch (model.awake, hours) {
+        case (.off, 0?), (.forever, nil): return true
+        case (.until(_, let chosen), let value?): return chosen == value
+        default: return false
+        }
+    }
+
+    private func detail(now: Date) -> String {
+        switch model.awake {
+        case .off: return "Mac засыпает как обычно"
+        case .forever: return "Пока не выключите"
+        case .until(let end, _): return "Ещё \(KeepAwake.left(end.timeIntervalSince(now), short: false))"
+        }
     }
 }

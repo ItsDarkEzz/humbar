@@ -48,6 +48,7 @@ enum Snapshots {
         scene("06-volume") { model in model.flash = .volume(0.62, muted: false) }
         scene("07-brightness") { model in model.flash = .brightness(0.4) }
         scene("08-charging") { model in model.flash = .charging(82) }
+        scene("08b-awake") { model in model.awake = .until(Date().addingTimeInterval(3540), hours: 1) }
         scene("09-agent-done") { model in model.flash = .agentDone(.claude, "isle") }
         scene("10-permission", height: 260) { model in
             model.sessions = ["a": session("a", "isle", .waiting)]
@@ -133,6 +134,7 @@ enum Snapshots {
         }
         hub(.shortcuts, "20-tab-shortcuts") { model in model.shortcutNames = ["Shazam", "CarPlay"] }
         hub(.devices, "21-tab-devices") { model in
+            model.awake = .until(Date().addingTimeInterval(3 * 3600 - 60), hours: 3)
             model.battery = Battery(percent: 82, charging: true, onAC: true)
             model.devices = [DeviceBattery(name: "AirPods Pro", symbol: "airpods", parts: [("Л", 74), ("П", 71), ("Кейс", 40)])]
         }

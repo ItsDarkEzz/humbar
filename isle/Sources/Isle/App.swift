@@ -190,10 +190,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         Task { [weak self] in
             while !Task.isCancelled {
-                let wait = self?.model.timer.flatMap { $0.isPaused ? nil : min(30, max(0.2, $0.remaining(at: Date()))) } ?? 30
+                var wait = self?.model.timer.flatMap { $0.isPaused ? nil : min(30, max(0.2, $0.remaining(at: Date()))) } ?? 30
+                if case .until(let end, _)? = self?.model.awake { wait = min(wait, max(0.2, end.timeIntervalSinceNow)) }
                 try? await Task.sleep(for: .seconds(wait), tolerance: .milliseconds(100))
                 guard let self else { return }
                 self.model.expireSessions()
+                if case .until(let end, _) = self.model.awake, end <= Date() { self.model.awake = .off }
                 guard let timer = self.model.timer, !timer.isPaused, timer.remaining(at: Date()) <= 0 else { continue }
                 self.model.timer = nil
                 NSSound(named: "Glass")?.play()
