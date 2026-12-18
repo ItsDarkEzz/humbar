@@ -111,9 +111,21 @@ struct NowPlaying: Equatable {
 
 struct RunningTimer: Equatable {
     let total: TimeInterval
-    let endsAt: Date
+    var endsAt: Date
+    var pausedRemaining: TimeInterval? = nil
 
-    func remaining(at now: Date) -> TimeInterval { max(0, endsAt.timeIntervalSince(now)) }
+    var isPaused: Bool { pausedRemaining != nil }
+
+    func remaining(at now: Date) -> TimeInterval { pausedRemaining ?? max(0, endsAt.timeIntervalSince(now)) }
+
+    mutating func togglePause(at now: Date = Date()) {
+        if let left = pausedRemaining {
+            endsAt = now.addingTimeInterval(left)
+            pausedRemaining = nil
+        } else {
+            pausedRemaining = remaining(at: now)
+        }
+    }
 }
 
 struct Usage: Equatable {

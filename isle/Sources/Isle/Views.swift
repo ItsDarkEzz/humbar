@@ -10,6 +10,7 @@ enum Palette {
     static let track = Color.white.opacity(0.12)
     static let accent = Color(red: 0.19, green: 0.82, blue: 0.35)
     static let record = Color(red: 1, green: 0.27, blue: 0.23)
+    static let timer = Color(red: 1, green: 0.62, blue: 0.04)
 }
 
 struct NotchMetrics: Equatable {
@@ -188,13 +189,14 @@ struct Ring: View {
     let progress: Double
     var size: CGFloat = 16
     var line: CGFloat = 2.5
+    var color: Color = Palette.accent
 
     var body: some View {
         ZStack {
             Circle().stroke(Palette.track, lineWidth: line)
             Circle()
                 .trim(from: 0, to: max(0.001, min(1, progress)))
-                .stroke(Palette.accent, style: StrokeStyle(lineWidth: line, lineCap: .round))
+                .stroke(color, style: StrokeStyle(lineWidth: line, lineCap: .round))
                 .rotationEffect(.degrees(-90))
                 .opacity(progress > 0.002 ? 1 : 0)
         }
@@ -250,13 +252,13 @@ struct CompactView: View {
             }
         case .timer:
             Sides(notchWidth: notchWidth) {
-                Image(systemName: "timer").font(.system(size: 13, weight: .medium))
+                Image(systemName: "timer").font(.system(size: 13, weight: .semibold)).foregroundStyle(Palette.timer)
             } trailing: {
                 if let timer = model.timer {
                     TimelineView(.periodic(from: .now, by: 1)) { context in
                         let left = timer.remaining(at: context.date)
                         HStack(spacing: 8) {
-                            Ring(progress: left / timer.total)
+                            Ring(progress: left / timer.total, color: Palette.timer)
                             Text(clock(left)).monospacedDigit()
                         }
                     }
@@ -342,17 +344,63 @@ struct Equalizer: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        TimelineView(.animation(minimumInterval: 1 / 30, paused: !playing || reduceMotion)) { context in
-            let t = context.date.timeIntervalSinceReferenceDate
+        if Snapshots.active {
             HStack(alignment: .center, spacing: 2) {
-                ForEach(0..<4, id: \.self) { index in
-                    let phase = sin(t * (2.1 + Double(index) * 0.7) + Double(index) * 1.3)
-                    Capsule()
-                        .fill(Palette.secondary)
-                        .frame(width: 2.5, height: playing ? (reduceMotion ? 8 : 5 + 7 * (phase + 1) / 2) : 3)
+                ForEach([0.5, 0.9, 0.65, 0.8], id: \.self) { level in
+                    Capsule().fill(Palette.secondary).frame(width: 2.5, height: playing ? 14 * level : 3)
                 }
             }
-            .frame(height: 14)
+            .frame(width: 16, height: 14)
+        } else {
+            EqualizerLayers(playing: playing && !reduceMotion).frame(width: 16, height: 14)
+        }
+    }
+}
+
+private struct EqualizerLayers: NSViewRepresentable {
+    let playing: Bool
+
+    func makeNSView(context: Context) -> EqualizerView { EqualizerView() }
+    func updateNSView(_ view: EqualizerView, context: Context) { view.set(playing: playing) }
+}
+
+final class EqualizerView: NSView {
+    private var bars: [CALayer] = []
+    private var playing: Bool?
+
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        wantsLayer = true
+        for index in 0..<4 {
+            let bar = CALayer()
+            bar.backgroundColor = NSColor.white.withAlphaComponent(0.62).cgColor
+            bar.cornerRadius = 1.25
+            bar.frame = CGRect(x: CGFloat(index) * 4.5, y: 0, width: 2.5, height: 14)
+            layer?.addSublayer(bar)
+            bars.append(bar)
+        }
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    func set(playing: Bool) {
+        guard playing != self.playing else { return }
+        self.playing = playing
+        for (index, bar) in bars.enumerated() {
+            bar.removeAllAnimations()
+            if playing {
+                let pulse = CABasicAnimation(keyPath: "transform.scale.y")
+                pulse.fromValue = 0.3
+                pulse.toValue = 1.0
+                pulse.duration = 0.42 + Double(index) * 0.11
+                pulse.autoreverses = true
+                pulse.repeatCount = .infinity
+                pulse.timeOffset = Double(index) * 0.17
+                pulse.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+                bar.add(pulse, forKey: "pulse")
+            } else {
+                bar.transform = CATransform3DMakeScale(1, 3 / 14, 1)
+            }
         }
     }
 }
@@ -1708,23 +1756,47 @@ private struct TimerTile: View {
     @ObservedObject var model: IslandModel
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        Group {
             if let timer = model.timer {
                 TimelineView(.periodic(from: .now, by: 1)) { context in
-                    HStack(spacing: 12) {
-                        Ring(progress: timer.remaining(at: context.date) / timer.total, size: 46, line: 4)
-                        Text(clock(timer.remaining(at: context.date))).font(.system(size: 20)).foregroundStyle(Palette.primary).monospacedDigit()
+                    HStack(alignment: .center, spacing: 8) {
+                        RoundGlyphButton(symbol: timer.isPaused ? "play.fill" : "pause.fill", tint: Palette.timer) {
+                            model.timer?.togglePause()
+                        }
+                        RoundGlyphButton(symbol: "xmark", tint: Color.white) { model.timer = nil }
+                        Spacer(minLength: 4)
+                        VStack(alignment: .trailing, spacing: 0) {
+                            Text(timer.isPaused ? "Пауза" : "Таймер").font(.system(size: 11, weight: .medium))
+                            Text(clock(timer.remaining(at: context.date)))
+                                .font(.system(size: 26, weight: .light))
+                                .monospacedDigit()
+                                .minimumScaleFactor(0.7)
+                        }
+                        .foregroundStyle(Palette.timer)
+                        .lineLimit(1)
                     }
+                    .frame(maxHeight: .infinity)
                 }
-                IslandButton(title: "Стоп", style: .raised, inset: 12, height: 28) { model.timer = nil }
             } else {
-                HStack(spacing: 12) {
-                    Ring(progress: 0, size: 46, line: 4)
-                    TileLabel(title: "Таймер", detail: "Минуты")
-                }
-                HStack(spacing: 6) {
-                    ForEach([5, 15, 25], id: \.self) { minutes in
-                        IslandButton(title: "\(minutes)", style: .raised, inset: 10, height: 28) { model.startTimer(minutes: minutes) }
+                VStack(alignment: .leading, spacing: 12) {
+                    HStack(spacing: 6) {
+                        Image(systemName: "timer").font(.system(size: 13, weight: .semibold)).foregroundStyle(Palette.timer)
+                        Text("Таймер").font(.system(size: 13, weight: .medium)).foregroundStyle(Palette.primary)
+                    }
+                    HStack(spacing: 10) {
+                        ForEach([5, 15, 25], id: \.self) { minutes in
+                            Button { model.startTimer(minutes: minutes) } label: {
+                                VStack(spacing: 0) {
+                                    Text("\(minutes)").font(.system(size: 17, weight: .semibold)).monospacedDigit()
+                                    Text("мин").font(.system(size: 9, weight: .medium))
+                                }
+                                .foregroundStyle(Palette.timer)
+                                .frame(width: 48, height: 48)
+                                .background(Circle().fill(Palette.timer.opacity(0.2)))
+                                .contentShape(Circle())
+                            }
+                            .buttonStyle(PressDimStyle())
+                        }
                     }
                 }
             }
@@ -1732,5 +1804,31 @@ private struct TimerTile: View {
         .padding(12)
         .frame(maxWidth: .infinity, minHeight: 116, maxHeight: 116, alignment: .topLeading)
         .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Palette.surface))
+    }
+}
+
+private struct RoundGlyphButton: View {
+    let symbol: String
+    let tint: Color
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: symbol)
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundStyle(tint)
+                .frame(width: 36, height: 36)
+                .background(Circle().fill(tint.opacity(0.2)))
+                .contentShape(Circle())
+        }
+        .buttonStyle(PressDimStyle())
+    }
+}
+
+private struct PressDimStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .opacity(configuration.isPressed ? 0.55 : 1)
+            .animation(configuration.isPressed ? nil : .easeOut(duration: 0.15), value: configuration.isPressed)
     }
 }

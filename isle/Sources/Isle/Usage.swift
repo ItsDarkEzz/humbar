@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 
 enum UsageSource {
     static func limits() async -> (Usage.Window?, Usage.Window?)? {
@@ -51,29 +52,43 @@ enum UsageSource {
 final class TokenLedger: @unchecked Sendable {
     static let shared = TokenLedger()
 
-    struct Scan {
-        var requests: [String: (day: Date, tokens: Int)] = [:]
-        var anonymous: [Date: Int] = [:]
+    struct Scan: Codable {
+        var requests: [String: [Int]] = [:]
+        var anonymous: [String: Int] = [:]
+
+        mutating func merge(_ other: Scan) {
+            requests.merge(other.requests) { old, _ in old }
+            anonymous.merge(other.anonymous) { $0 + $1 }
+        }
     }
 
-    private struct Entry {
-        let modified: Date
-        let size: Int
-        let scan: Scan
+    private struct Entry: Codable {
+        var modified: Double
+        var size: Int
+        var offset: Int
+        var scan: Scan
     }
 
     private var cache: [String: Entry] = [:]
+    private var loaded = false
     private let lock = NSLock()
+    private let store = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        .appendingPathComponent("Isle/token-ledger.json")
 
     func daily(days: Int = 14, now: Date = Date()) -> [DayTokens] {
         lock.lock()
         defer { lock.unlock() }
+        if !loaded {
+            loaded = true
+            if let data = try? Data(contentsOf: store), let saved = try? JSONDecoder().decode([String: Entry].self, from: data) { cache = saved }
+        }
         let calendar = Calendar.current
         let today = calendar.startOfDay(for: now)
         guard let first = calendar.date(byAdding: .day, value: -(days - 1), to: today) else { return [] }
         var totals: [Date: Int] = [:]
         var seen = Set<String>()
         var live = Set<String>()
+        var changed = false
         let root = URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent(".claude/projects")
         let keys: [URLResourceKey] = [.contentModificationDateKey, .fileSizeKey]
         let enumerator = FileManager.default.enumerator(at: root, includingPropertiesForKeys: keys)
@@ -84,46 +99,65 @@ final class TokenLedger: @unchecked Sendable {
                   let modified = values.contentModificationDate, modified >= first else { continue }
             let size = values.fileSize ?? 0
             live.insert(url.path)
-            var entry = cache[url.path]
-            if entry?.modified != modified || entry?.size != size {
-                entry = Entry(modified: modified, size: size, scan: Self.scan(url, calendar: calendar))
+            var entry = cache[url.path] ?? Entry(modified: 0, size: 0, offset: 0, scan: Scan())
+            if entry.size != size || entry.modified != modified.timeIntervalSince1970 {
+                if size < entry.offset { entry = Entry(modified: 0, size: 0, offset: 0, scan: Scan()) }
+                let (scan, offset) = Self.scan(url, from: entry.offset, calendar: calendar)
+                entry.scan.merge(scan)
+                entry.offset = offset
+                entry.size = size
+                entry.modified = modified.timeIntervalSince1970
                 cache[url.path] = entry
+                changed = true
             }
-            guard let scan = entry?.scan else { continue }
-            for (day, tokens) in scan.anonymous where day >= first { totals[day, default: 0] += tokens }
-            for (request, usage) in scan.requests where usage.day >= first && seen.insert(request).inserted {
-                totals[usage.day, default: 0] += usage.tokens
+            for (day, tokens) in entry.scan.anonymous {
+                let date = Date(timeIntervalSince1970: Double(day) ?? 0)
+                if date >= first { totals[date, default: 0] += tokens }
+            }
+            for (request, usage) in entry.scan.requests where usage.count == 2 {
+                let date = Date(timeIntervalSince1970: Double(usage[0]))
+                if date >= first, seen.insert(request).inserted { totals[date, default: 0] += usage[1] }
             }
         }
+        let before = cache.count
         cache = cache.filter { live.contains($0.key) }
+        if changed || cache.count != before, let data = try? JSONEncoder().encode(cache) {
+            try? data.write(to: store, options: .atomic)
+        }
         return (0..<days).compactMap { offset in
             calendar.date(byAdding: .day, value: offset, to: first).map { DayTokens(day: $0, tokens: totals[$0] ?? 0) }
         }
     }
 
-    static func scan(_ url: URL, calendar: Calendar) -> Scan {
+    static func scan(_ url: URL, from start: Int, calendar: Calendar) -> (Scan, Int) {
         var result = Scan()
-        guard let data = try? Data(contentsOf: url, options: .alwaysMapped) else { return result }
+        guard let data = try? Data(contentsOf: url, options: .alwaysMapped), start < data.count else { return (result, start) }
+        var processed = start
         data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
             guard let base = raw.baseAddress else { return }
             let end = base + raw.count
-            var cursor = base
-            while let hit = find("\"usage\":{\"input_tokens\":", from: cursor, to: end) {
-                let lineEnd = memchr(hit, 0x0A, end - hit).map { UnsafeRawPointer($0) } ?? end
+            var back = end - 1
+            while back >= base + start, back.load(as: UInt8.self) != 0x0A { back -= 1 }
+            guard back >= base + start else { return }
+            let limit = back + 1
+            processed = limit - base
+            var cursor = base + start
+            while let hit = find("\"usage\":{\"input_tokens\":", from: cursor, to: limit) {
+                let lineEnd = memchr(hit, 0x0A, limit - hit).map { UnsafeRawPointer($0) } ?? limit
                 cursor = lineEnd
                 let window = min(lineEnd, hit + 600)
                 let tokens = ["\"input_tokens\":", "\"cache_creation_input_tokens\":", "\"output_tokens\":"]
                     .reduce(0) { $0 + (number(after: $1, from: hit, to: window) ?? 0) }
                 guard let stamp = string(after: "\"timestamp\":\"", from: hit, to: lineEnd).flatMap(parseStamp) else { continue }
-                let day = calendar.startOfDay(for: stamp)
+                let day = Int(calendar.startOfDay(for: stamp).timeIntervalSince1970)
                 if let request = string(after: "\"requestId\":\"", from: hit, to: lineEnd) {
-                    if result.requests[request] == nil { result.requests[request] = (day, tokens) }
+                    if result.requests[request] == nil { result.requests[request] = [day, tokens] }
                 } else {
-                    result.anonymous[day, default: 0] += tokens
+                    result.anonymous[String(day), default: 0] += tokens
                 }
             }
         }
-        return result
+        return (result, processed)
     }
 
     private static func find(_ needle: String, from: UnsafeRawPointer, to: UnsafeRawPointer) -> UnsafeRawPointer? {

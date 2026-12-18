@@ -63,7 +63,10 @@ final class BrightnessWatcher {
 
     func start() {
         guard getter != nil else { return }
-        timer = Timer.scheduledTimer(withTimeInterval: 0.2, repeats: true) { [weak self] _ in self?.poll() }
+        let timer = Timer(timeInterval: 0.33, repeats: true) { [weak self] _ in self?.poll() }
+        timer.tolerance = 0.07
+        RunLoop.main.add(timer, forMode: .common)
+        self.timer = timer
     }
 
     private func poll() {

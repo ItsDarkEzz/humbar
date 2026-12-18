@@ -8,6 +8,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var metrics = NotchMetrics()
     private var islandRect: CGRect = .zero
     private var pollTimer: Timer?
+    private var pollInterval: TimeInterval = 0
     private var pendingHover: (value: Bool, since: Date)?
     private var idleDragCount = NSPasteboard(name: .drag).changeCount
     private var lastInside: Bool?
@@ -90,9 +91,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func trackMouse() {
-        pollTimer = Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { [weak self] _ in
+        schedulePoll(every: 0.25)
+    }
+
+    private func schedulePoll(every interval: TimeInterval) {
+        guard interval != pollInterval else { return }
+        pollInterval = interval
+        pollTimer?.invalidate()
+        let timer = Timer(timeInterval: interval, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.poll() }
         }
+        timer.tolerance = interval * 0.2
+        RunLoop.main.add(timer, forMode: .common)
+        pollTimer = timer
     }
 
     private func poll() {
@@ -113,7 +124,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         let inside = !dragging && island.insetBy(dx: -4, dy: -4).contains(mouse)
-        panel.ignoresMouseEvents = !(inside || targeting)
+        let passThrough = !(inside || targeting)
+        if panel.ignoresMouseEvents != passThrough { panel.ignoresMouseEvents = passThrough }
+        let near = island.insetBy(dx: -160, dy: -160).contains(mouse)
+        schedulePoll(every: near || buttonDown || model.hovering || model.dropTargeting ? 0.05 : 0.25)
         if inside != lastInside {
             lastInside = inside
             Log.write("inside \(inside) mouse \(mouse) island \(island)")
@@ -176,9 +190,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         Task { [weak self] in
             while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(1))
-                self?.model.expireSessions()
-                guard let self, let timer = self.model.timer, timer.remaining(at: Date()) <= 0 else { continue }
+                let wait = self?.model.timer.flatMap { $0.isPaused ? nil : min(30, max(0.2, $0.remaining(at: Date()))) } ?? 30
+                try? await Task.sleep(for: .seconds(wait), tolerance: .milliseconds(100))
+                guard let self else { return }
+                self.model.expireSessions()
+                guard let timer = self.model.timer, !timer.isPaused, timer.remaining(at: Date()) <= 0 else { continue }
                 self.model.timer = nil
                 NSSound(named: "Glass")?.play()
             }
