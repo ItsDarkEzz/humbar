@@ -66,7 +66,7 @@ enum Sections {
         switch tab {
         case .calendar: refreshCalendar(model)
         case .shortcuts: refreshShortcuts(model)
-        case .devices: refreshDevices(model)
+        case .power: refreshDevices(model)
         default: break
         }
     }
@@ -102,6 +102,21 @@ enum Sections {
                 snapshot.reminders = Array(found.sorted { ($0.due ?? .distantFuture) < ($1.due ?? .distantFuture) }.prefix(5))
             }
             model.calendar = snapshot
+        }
+    }
+
+    private static var announced = Set<String>()
+
+    static func checkUpcoming(_ model: IslandModel) {
+        guard Preferences.alert("calendar"), EKEventStore.authorizationStatus(for: .event) == .fullAccess else { return }
+        let now = Date()
+        let predicate = store.predicateForEvents(withStart: now.addingTimeInterval(-60), end: now.addingTimeInterval(5 * 60), calendars: nil)
+        for event in store.events(matching: predicate) where !event.isAllDay && event.startDate >= now.addingTimeInterval(-60) {
+            let id = (event.eventIdentifier ?? event.title ?? "") + "\(event.startDate.timeIntervalSince1970)"
+            guard announced.insert(id).inserted else { continue }
+            let minutes = max(0, Int((event.startDate.timeIntervalSince(now) / 60).rounded()))
+            model.show(.eventSoon(title: event.title ?? "Событие", minutes: minutes), for: 6)
+            return
         }
     }
 
@@ -197,6 +212,7 @@ final class ClipboardWatcher {
     private func poll(_ model: IslandModel) {
         let board = NSPasteboard.general
         guard board.changeCount != lastCount else { return }
+        guard Preferences.bool("clipboard.enabled") else { lastCount = board.changeCount; return }
         lastCount = board.changeCount
         let types = Set((board.types ?? []).map(\.rawValue))
         guard types.isDisjoint(with: Self.skipped) else { return }
@@ -212,7 +228,8 @@ final class ClipboardWatcher {
         let item = ClipItem(content: content, date: Date(), sourceBundleID: source)
         if let text = item.text { model.clips.removeAll { $0.text == text } }
         model.clips.insert(item, at: 0)
-        if model.clips.count > 30 { model.clips.removeLast(model.clips.count - 30) }
+        let limit = max(5, Preferences.int("clipboard.limit"))
+        if model.clips.count > limit { model.clips.removeLast(model.clips.count - limit) }
     }
 
     func copy(_ item: ClipItem, model: IslandModel) {

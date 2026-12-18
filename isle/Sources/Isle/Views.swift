@@ -14,16 +14,18 @@ enum Palette {
 }
 
 struct NotchMetrics: Equatable {
+    static let hubWidth: CGFloat = 820
+    static var compactSide: CGFloat { CGFloat(Preferences.double("compactSide")) }
     var width: CGFloat = 185
     var height: CGFloat = 32
 
     func size(for presentation: Presentation) -> CGSize {
         switch presentation {
         case .notch: return CGSize(width: width, height: height)
-        case .compact: return CGSize(width: width + 2 * 84, height: height)
-        case .flash: return CGSize(width: width + 2 * 96, height: height)
+        case .compact: return CGSize(width: width + 2 * NotchMetrics.compactSide, height: height)
+        case .flash(let flash): return flash.isAlert ? CGSize(width: 460, height: 0) : CGSize(width: width + 2 * 96, height: height)
         case .request: return CGSize(width: 560, height: 0)
-        case .hub: return CGSize(width: 700, height: 0)
+        case .hub: return CGSize(width: NotchMetrics.hubWidth, height: 0)
         case .drop: return CGSize(width: 640, height: 0)
         }
     }
@@ -68,6 +70,7 @@ struct IslandView: View {
     let metrics: NotchMetrics
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var heights: [String: CGFloat] = [:]
+    @AppStorage("compactSide") private var compactSide = 72.0
 
     var body: some View {
         let presentation = model.presentation
@@ -76,15 +79,18 @@ struct IslandView: View {
         let key = presentation.layoutKey
         let shape = CGSize(width: target.width, height: expanded ? (heights[key] ?? metrics.height) : target.height)
         let radius: CGFloat = expanded ? 28 : 10
-        let motion: Animation = reduceMotion ? .easeInOut(duration: 0.2) : .spring(response: 0.5, dampingFraction: 1)
-
+        let motion: Animation = reduceMotion ? .easeInOut(duration: 0.2) : .spring(response: 0.48, dampingFraction: 0.8)
         ZStack(alignment: .top) {
-            IslandShape(radius: radius)
-                .fill(presentation == .notch ? Color.clear : Color.black)
-            content(presentation, width: target.width - 12, expanded: expanded)
+                IslandShape(radius: radius)
+                    .fill(presentation == .notch ? Color.clear : Color.black)
+                content(presentation, width: target.width - 12, expanded: expanded)
         }
         .frame(width: shape.width, height: shape.height, alignment: .top)
         .clipShape(IslandShape(radius: radius))
+        .contentShape(Rectangle())
+        .gesture(SpatialTapGesture().onEnded { tap in
+            model.tapIsland(at: tap.location.x / max(1, shape.width))
+        }, including: presentation.isCollapsed ? .all : .subviews)
         .background(GeometryReader { proxy in
             Color.clear.preference(key: IslandFrameKey.self, value: proxy.frame(in: .global))
         })
@@ -94,6 +100,7 @@ struct IslandView: View {
             MainActor.assumeIsolated { heights.merge(measured) { $1 } }
         }
         .modifier(ShelfDrop(model: model))
+        .modifier(IslandMenu())
         .environment(\.colorScheme, .dark)
     }
 
@@ -104,9 +111,16 @@ struct IslandView: View {
             switch presentation {
             case .notch:
                 Color.clear.frame(width: width, height: metrics.height)
-            case .compact(let compact):
-                CompactView(model: model, compact: compact, notchWidth: metrics.width)
+            case .compact(let compact, let secondary):
+                CompactView(model: model, compact: compact, notchWidth: metrics.width, crowded: secondary != nil)
+                    .environment(\.islandSecondary, secondary.map { AnyView(SecondaryGlyph(model: model, compact: $0)) })
                     .frame(width: width, height: metrics.height)
+            case .flash(let flash) where flash.isAlert:
+                AlertView(model: model, flash: flash)
+                    .padding(.top, metrics.height)
+                    .frame(width: width)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .measured(key)
             case .flash(let flash):
                 FlashView(flash: flash, notchWidth: metrics.width)
                     .frame(width: width, height: metrics.height)
@@ -164,14 +178,29 @@ extension Presentation {
     }
 }
 
+private struct SecondaryKey: EnvironmentKey {
+    static let defaultValue: AnyView? = nil
+}
+
+extension EnvironmentValues {
+    var islandSecondary: AnyView? {
+        get { self[SecondaryKey.self] }
+        set { self[SecondaryKey.self] = newValue }
+    }
+}
+
 private struct Sides<Leading: View, Trailing: View>: View {
     let notchWidth: CGFloat
     @ViewBuilder var leading: Leading
     @ViewBuilder var trailing: Trailing
+    @Environment(\.islandSecondary) private var secondary
 
     var body: some View {
         HStack(spacing: 0) {
-            HStack(spacing: 8) { leading }
+            HStack(spacing: 6) {
+                leading
+                if let secondary { secondary.frame(width: 16, height: 16).fixedSize() }
+            }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.leading, 12)
             Spacer().frame(width: notchWidth - 12)
@@ -208,6 +237,7 @@ struct CompactView: View {
     @ObservedObject var model: IslandModel
     let compact: Presentation.Compact
     let notchWidth: CGFloat
+    var crowded = false
 
     var body: some View {
         switch compact {
@@ -232,16 +262,23 @@ struct CompactView: View {
                     }
                 }
             }
-        case .agents(let working, let waiting):
+        case .agentsWaiting(let count):
             Sides(notchWidth: notchWidth) {
-                ForEach(model.activeHosts, id: \.self) { host in
-                    AppIcon(bundleID: host, fallback: AppIcon.name(of: host) ?? "", size: 18)
+                ForEach(model.activeHosts.prefix(crowded ? 1 : 2), id: \.self) { host in
+                    HostIcon(group: host, size: 18)
                 }
-                Text("\(working + waiting)").foregroundStyle(Palette.primary).monospacedDigit()
+                Text("\(count)").foregroundStyle(Palette.primary).monospacedDigit()
             } trailing: {
-                if waiting > 0 {
-                    Text("Ждёт").foregroundStyle(Palette.accent)
-                } else if let limit = model.usage.fiveHour {
+                Text("Ждёт ответа").foregroundStyle(Palette.accent)
+            }
+        case .agents(let working):
+            Sides(notchWidth: notchWidth) {
+                ForEach(model.activeHosts.prefix(crowded ? 1 : 2), id: \.self) { host in
+                    HostIcon(group: host, size: 18)
+                }
+                Text("\(working)").foregroundStyle(Palette.primary).monospacedDigit()
+            } trailing: {
+                if let limit = model.usage.fiveHour {
                     Ring(progress: limit.percent / 100)
                     Text("\(Int(limit.percent.rounded()))%").foregroundStyle(Palette.primary).monospacedDigit()
                 } else if let start = model.oldestWorkingStart {
@@ -281,7 +318,7 @@ struct CompactView: View {
             Sides(notchWidth: notchWidth) {
                 Artwork(image: model.music?.artwork, size: 20, radius: 5)
             } trailing: {
-                Equalizer(playing: model.music?.playing == true)
+                Equalizer(playing: model.music?.playing == true, tint: model.musicTint)
             }
         }
     }
@@ -301,7 +338,9 @@ struct FlashView: View {
             case .charging:
                 Text("Зарядка")
             case .agentDone(let agent, _):
-                AppIcon(bundleID: agent.bundleID, fallback: agent.title, size: 18)
+                AgentGlyph(agent: agent, size: 18)
+            default:
+                EmptyView()
             }
         } trailing: {
             switch flash {
@@ -314,6 +353,8 @@ struct FlashView: View {
                 Text("\(percent)%").foregroundStyle(Palette.primary).monospacedDigit()
             case .agentDone:
                 Text("Готово").foregroundStyle(Palette.accent)
+            default:
+                EmptyView()
             }
         }
     }
@@ -354,27 +395,32 @@ struct Artwork: View {
 
 struct Equalizer: View {
     let playing: Bool
+    var tint: NSColor? = nil
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         if Snapshots.active {
             HStack(alignment: .center, spacing: 2) {
                 ForEach([0.5, 0.9, 0.65, 0.8], id: \.self) { level in
-                    Capsule().fill(Palette.secondary).frame(width: 2.5, height: playing ? 14 * level : 3)
+                    Capsule().fill(tint.map(Color.init(nsColor:)) ?? Palette.secondary).frame(width: 2.5, height: playing ? 14 * level : 3)
                 }
             }
             .frame(width: 16, height: 14)
         } else {
-            EqualizerLayers(playing: playing && !reduceMotion).frame(width: 16, height: 14)
+            EqualizerLayers(playing: playing && !reduceMotion, tint: tint).frame(width: 16, height: 14)
         }
     }
 }
 
 private struct EqualizerLayers: NSViewRepresentable {
     let playing: Bool
+    let tint: NSColor?
 
     func makeNSView(context: Context) -> EqualizerView { EqualizerView() }
-    func updateNSView(_ view: EqualizerView, context: Context) { view.set(playing: playing) }
+    func updateNSView(_ view: EqualizerView, context: Context) {
+        view.set(playing: playing)
+        view.set(tint: tint)
+    }
 }
 
 final class EqualizerView: NSView {
@@ -395,6 +441,11 @@ final class EqualizerView: NSView {
     }
 
     required init?(coder: NSCoder) { nil }
+
+    func set(tint: NSColor?) {
+        let color = (tint ?? NSColor.white.withAlphaComponent(0.62)).cgColor
+        for bar in bars where bar.backgroundColor != color { bar.backgroundColor = color }
+    }
 
     func set(playing: Bool) {
         guard playing != self.playing else { return }
@@ -427,7 +478,7 @@ private struct Header: View {
 
     var body: some View {
         HStack(alignment: .center, spacing: 12) {
-            if let icon { AppIcon(bundleID: icon, fallback: "", size: 36) }
+            if let icon { HostIcon(group: icon, size: 36) }
             VStack(alignment: .leading, spacing: 2) {
                 Text(caption).font(.system(size: 11)).foregroundStyle(Palette.muted)
                 Text(title).font(.system(size: 15, weight: .medium)).foregroundStyle(Palette.primary)
@@ -514,7 +565,7 @@ struct RequestView: View {
         VStack(alignment: .leading, spacing: 16) {
             TimelineView(.periodic(from: .now, by: 1)) { context in
                 Header(
-                    icon: request.host ?? request.agent.bundleID,
+                    icon: request.host ?? (AppIcon.image(for: request.agent.bundleID) != nil ? request.agent.bundleID : "agent:\(request.agent.rawValue)"),
                     caption: requestCaption,
                     title: request.project,
                     trailingCaption: "Ждёт",
@@ -678,7 +729,7 @@ struct HubView: View {
         case .calendar: CalendarTab(model: model)
         case .clipboard: ClipboardTab(model: model)
         case .shortcuts: ShortcutsTab(model: model)
-        case .devices: DevicesTab(model: model)
+        case .power: DevicesTab(model: model)
         }
     }
 }
@@ -688,30 +739,17 @@ private struct MainTab: View {
 
     var body: some View {
         VStack(spacing: 12) {
-            HStack(alignment: .top, spacing: 12) {
-                MusicCard(music: model.music)
-                    .frame(width: 236)
-                LimitsCard(usage: model.usage)
-            }
-            HStack(alignment: .top, spacing: 12) {
-                ScreenTile(model: model)
-                VoiceTile(model: model)
-                TimerTile(model: model)
+            MusicCard(music: model.music)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            ControlsRow(model: model)
+            if !model.shelf.isEmpty {
+                VStack(alignment: .leading, spacing: 8) {
+                    Caption(text: "Полка", trailing: "Перетащите, чтобы забрать")
+                    ShelfRow(model: model)
+                }
             }
             if let notice = model.notice {
                 Text(notice).font(.system(size: 11)).foregroundStyle(Palette.record).frame(maxWidth: .infinity, alignment: .leading)
-            }
-            if !model.shelf.isEmpty {
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack {
-                        Text("Полка")
-                        Spacer(minLength: 8)
-                        Text("Перетащите файл, чтобы забрать").lineLimit(1)
-                    }
-                    .font(.system(size: 11))
-                    .foregroundStyle(Palette.muted)
-                    ShelfRow(model: model)
-                }
             }
         }
     }
@@ -721,42 +759,44 @@ private struct MusicCard: View {
     let music: NowPlaying?
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            HStack(spacing: 12) {
-                Artwork(image: music?.artwork, size: 64, radius: 14)
-                    .overlay(alignment: .bottomTrailing) {
-                        if let source = music?.sourceBundleID {
-                            AppIcon(bundleID: source, fallback: "", size: 22)
-                                .shadow(color: .black.opacity(0.45), radius: 3, y: 1)
-                                .offset(x: 6, y: 6)
-                        }
+        HStack(spacing: 14) {
+            Artwork(image: music?.artwork, size: 52, radius: 12)
+                .onTapGesture {
+                    if let id = music?.sourceBundleID, let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: id) {
+                        NSWorkspace.shared.openApplication(at: url, configuration: NSWorkspace.OpenConfiguration())
                     }
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(music?.title ?? "Ничего не играет").font(.system(size: 15, weight: .medium)).foregroundStyle(Palette.primary)
-                    Text(music.map { $0.artist.isEmpty ? AppIcon.name(of: $0.sourceBundleID) ?? "" : $0.artist } ?? "Музыка появится здесь")
-                        .font(.system(size: 13)).foregroundStyle(Palette.secondary)
                 }
-                .lineLimit(1)
-            }
-            if let music {
-                TimelineView(.periodic(from: .now, by: 1)) { context in
-                    let elapsed = music.playing ? music.elapsed + context.date.timeIntervalSince(music.elapsedAt) : music.elapsed
-                    VStack(spacing: 8) {
-                        LevelBarWide(value: music.duration > 0 ? elapsed / music.duration : 0)
-                        HStack {
+                .overlay(alignment: .bottomTrailing) {
+                    if let source = music?.sourceBundleID {
+                        AppIcon(bundleID: source, fallback: "", size: 18)
+                            .shadow(color: .black.opacity(0.45), radius: 3, y: 1)
+                            .offset(x: 5, y: 5)
+                    }
+                }
+            VStack(alignment: .leading, spacing: 4) {
+                Text(music?.title ?? "Ничего не играет").font(.system(size: 14, weight: .medium)).foregroundStyle(Palette.primary)
+                Text(music.map { $0.artist.isEmpty ? AppIcon.name(of: $0.sourceBundleID) ?? "" : $0.artist } ?? "Музыка появится здесь")
+                    .font(.system(size: 12)).foregroundStyle(Palette.secondary)
+                if let music {
+                    TimelineView(.periodic(from: .now, by: 1)) { context in
+                        let elapsed = music.playing ? music.elapsed + context.date.timeIntervalSince(music.elapsedAt) : music.elapsed
+                        HStack(spacing: 8) {
                             Text(clock(elapsed))
-                            Spacer()
-                            Text(clock(max(0, music.duration - elapsed)))
+                            LevelBarWide(value: music.duration > 0 ? elapsed / music.duration : 0, tint: (Preferences.bool("music.tint") ? music.tint : nil).map(Color.init(nsColor:)) ?? Palette.secondary,
+                                         onSeek: music.duration > 0 ? { fraction in MediaWatcher.seek(to: fraction * music.duration) } : nil)
+                            Text("-" + clock(max(0, music.duration - elapsed)))
                         }
-                        .font(.system(size: 11)).foregroundStyle(Palette.muted).monospacedDigit()
+                        .font(.system(size: 10)).foregroundStyle(Palette.muted).monospacedDigit()
                     }
                 }
-                HStack(spacing: 28) {
+            }
+            .lineLimit(1)
+            if let music {
+                HStack(spacing: 6) {
                     MediaKey(symbol: "backward.fill", command: "previous-track")
                     MediaKey(symbol: music.playing ? "pause.fill" : "play.fill", command: "toggle-play-pause", size: 20)
                     MediaKey(symbol: "forward.fill", command: "next-track")
                 }
-                .frame(maxWidth: .infinity)
             }
         }
     }
@@ -764,15 +804,33 @@ private struct MusicCard: View {
 
 private struct LevelBarWide: View {
     let value: Double
+    var tint: Color = Palette.secondary
+    var onSeek: ((Double) -> Void)? = nil
+    @State private var dragging: Double?
 
     var body: some View {
         GeometryReader { proxy in
+            let shown = dragging ?? value
             ZStack(alignment: .leading) {
                 Capsule().fill(Palette.track)
-                Capsule().fill(Palette.secondary).frame(width: proxy.size.width * max(0, min(1, value)))
+                Capsule().fill(tint).frame(width: proxy.size.width * max(0, min(1, shown)))
             }
+            .frame(height: dragging == nil ? 3 : 6)
+            .frame(maxHeight: .infinity)
+            .contentShape(Rectangle())
+            .gesture(onSeek == nil ? nil : DragGesture(minimumDistance: 0)
+                .onChanged { drag in dragging = max(0, min(1, drag.location.x / proxy.size.width)) }
+                .onEnded { _ in
+                    guard let target = dragging else { return }
+                    onSeek?(target)
+                    Task { @MainActor in
+                        try? await Task.sleep(for: .seconds(1.2))
+                        if dragging == target { dragging = nil }
+                    }
+                })
+            .animation(.easeOut(duration: 0.15), value: dragging == nil)
         }
-        .frame(height: 3)
+        .frame(height: 12)
     }
 }
 
@@ -1130,7 +1188,7 @@ private struct TabsBand: View {
         let tabs = HubTab.allCases
         HStack(spacing: 0) {
             group(Array(tabs.prefix(3))).frame(maxWidth: .infinity, alignment: .leading)
-            Color.clear.frame(width: notch.width)
+            Color.clear.frame(width: notch.width + 16)
             group(Array(tabs.suffix(3))).frame(maxWidth: .infinity, alignment: .trailing)
         }
         .frame(height: notch.height)
@@ -1157,9 +1215,10 @@ private struct TabButton: View {
     var body: some View {
         Button(action: action) {
             Text(title)
-                .font(.system(size: 12, weight: .medium))
+                .font(.system(size: 11, weight: .medium))
                 .foregroundStyle(selected ? Palette.primary : (hovering ? Palette.secondary : Palette.muted))
-                .padding(.horizontal, 10)
+                .fixedSize()
+                .padding(.horizontal, 8)
                 .frame(height: 24)
                 .background {
                     if selected {
@@ -1209,14 +1268,21 @@ private struct AgentsTab: View {
     @ObservedObject var model: IslandModel
 
     var body: some View {
+        VStack(alignment: .leading, spacing: 20) {
+            sessionsAndLimits
+            DayChart(days: model.usage.days)
+        }
+    }
+
+    private var sessionsAndLimits: some View {
         HStack(alignment: .top, spacing: 32) {
             VStack(alignment: .leading, spacing: 16) {
                 ForEach(model.hostGroups, id: \.self) { group in
                     let sessions = model.sessions.values.filter { $0.group == group }.sorted { $0.lastEvent > $1.lastEvent }
                     if sessions.isEmpty {
                         HStack(spacing: 8) {
-                            AppIcon(bundleID: group, fallback: "", size: 20)
-                            Text(AppIcon.name(of: group) ?? group).font(.system(size: 13, weight: .medium)).foregroundStyle(Palette.primary)
+                            HostIcon(group: group, size: 20)
+                            Text(HostIcon.title(of: group)).font(.system(size: 13, weight: .medium)).foregroundStyle(Palette.primary)
                             Text("нет активных сессий").font(.system(size: 13)).foregroundStyle(Palette.muted)
                         }
                     } else {
@@ -1242,16 +1308,16 @@ private struct AgentBlock: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 12) {
-                AppIcon(bundleID: group, fallback: "", size: 36)
+                HostIcon(group: group, size: 36)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(AppIcon.name(of: group) ?? group).font(.system(size: 11)).foregroundStyle(Palette.muted)
+                    Text(HostIcon.title(of: group)).font(.system(size: 11)).foregroundStyle(Palette.muted)
                     Text(summary).font(.system(size: 15, weight: .medium)).foregroundStyle(Palette.primary)
                 }
             }
             ForEach(sessions.prefix(4)) { session in
                 TimelineView(.periodic(from: .now, by: 1)) { context in
                     HStack(alignment: .firstTextBaseline, spacing: 8) {
-                        AppIcon(bundleID: session.agent.bundleID, fallback: "", size: 14)
+                        AgentGlyph(agent: session.agent, size: 14)
                             .alignmentGuide(.firstTextBaseline) { $0[VerticalAlignment.center] + 4.5 }
                         Text(session.project).foregroundStyle(Palette.primary)
                         if let tool = session.lastTool, session.phase != .waiting {
@@ -1675,167 +1741,87 @@ struct Waveform: View {
     }
 }
 
-private struct TileLabel: View {
-    let title: String
-    let detail: String
-    var detailColor: Color = Palette.muted
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 2) {
-            Text(title).font(.system(size: 13, weight: .medium)).foregroundStyle(Palette.primary)
-            Text(detail).font(.system(size: 11)).foregroundStyle(detailColor).monospacedDigit()
-        }
-        .lineLimit(1)
-    }
-}
-
-private struct MiniScreen: View {
-    let recording: Bool
-
-    var body: some View {
-        let shape = RoundedRectangle(cornerRadius: 7, style: .continuous)
-        ZStack(alignment: .top) {
-            MeshGradient(width: 3, height: 3, points: [
-                [0, 0], [0.5, 0], [1, 0],
-                [0, 0.5], [0.6, 0.45], [1, 0.5],
-                [0, 1], [0.5, 1], [1, 1],
-            ], colors: [
-                Color(red: 0.16, green: 0.22, blue: 0.55), Color(red: 0.32, green: 0.24, blue: 0.7), Color(red: 0.12, green: 0.46, blue: 0.78),
-                Color(red: 0.08, green: 0.5, blue: 0.62), Color(red: 0.42, green: 0.36, blue: 0.86), Color(red: 0.86, green: 0.42, blue: 0.62),
-                Color(red: 0.05, green: 0.32, blue: 0.4), Color(red: 0.2, green: 0.62, blue: 0.6), Color(red: 0.95, green: 0.62, blue: 0.48),
-            ])
-            Rectangle().fill(Color.white.opacity(0.22)).frame(height: 5)
-            UnevenRoundedRectangle(bottomLeadingRadius: 3, bottomTrailingRadius: 3).fill(Color.black).frame(width: 18, height: 5)
-        }
-        .clipShape(shape)
-        .overlay(shape.strokeBorder(recording ? Palette.record : Color.white.opacity(0.12), lineWidth: recording ? 2 : 1))
-        .frame(width: 72, height: 46)
-    }
-}
-
-private struct ScreenTile: View {
-    @ObservedObject var model: IslandModel
-
-    var body: some View {
-        Button { ScreenRecorder.shared.toggle(model: model) } label: {
-            VStack(alignment: .leading, spacing: 12) {
-                MiniScreen(recording: model.screenRecordingSince != nil)
-                if let since = model.screenRecordingSince {
-                    TimelineView(.periodic(from: .now, by: 1)) { context in
-                        TileLabel(title: "Остановить", detail: "Запись \(clock(context.date.timeIntervalSince(since)))", detailColor: Palette.record)
-                    }
-                } else {
-                    TileLabel(title: "Запись экрана", detail: "Весь экран на полку")
-                }
-            }
-            .padding(12)
-            .frame(maxWidth: .infinity, minHeight: 116, maxHeight: 116, alignment: .topLeading)
-        }
-        .buttonStyle(SurfaceButtonStyle())
-    }
-}
-
-private struct VoiceTile: View {
-    @ObservedObject var model: IslandModel
-
-    var body: some View {
-        let recording = model.voiceSince != nil
-        Button { VoiceRecorder.shared.toggle(model: model) } label: {
-            VStack(alignment: .leading, spacing: 12) {
-                Waveform(
-                    levels: recording ? model.voiceLevels.suffix(14).map { $0 } : VoiceTile.rest,
-                    color: recording ? Palette.record : Color.white.opacity(0.35),
-                    bar: 3,
-                    height: 46
-                )
-                .frame(height: 46)
-                if let since = model.voiceSince {
-                    TimelineView(.periodic(from: .now, by: 1)) { context in
-                        TileLabel(title: "Сохранить", detail: "Запись \(clock(context.date.timeIntervalSince(since)))", detailColor: Palette.record)
-                    }
-                } else {
-                    TileLabel(title: "Диктофон", detail: "Голос на полку")
-                }
-            }
-            .padding(12)
-            .frame(maxWidth: .infinity, minHeight: 116, maxHeight: 116, alignment: .topLeading)
-        }
-        .buttonStyle(SurfaceButtonStyle())
-    }
-
-    static let rest: [Float] = [0.18, 0.32, 0.52, 0.3, 0.7, 0.44, 0.9, 0.5, 0.64, 0.3, 0.5, 0.24, 0.4, 0.18]
-}
-
-private struct TimerTile: View {
-    @ObservedObject var model: IslandModel
-
-    var body: some View {
-        Group {
-            if let timer = model.timer {
-                TimelineView(.periodic(from: .now, by: 1)) { context in
-                    HStack(alignment: .center, spacing: 8) {
-                        RoundGlyphButton(symbol: timer.isPaused ? "play.fill" : "pause.fill", tint: Palette.timer) {
-                            model.timer?.togglePause()
-                        }
-                        RoundGlyphButton(symbol: "xmark", tint: Color.white) { model.timer = nil }
-                        Spacer(minLength: 4)
-                        VStack(alignment: .trailing, spacing: 0) {
-                            Text(timer.isPaused ? "Пауза" : "Таймер").font(.system(size: 11, weight: .medium))
-                            Text(clock(timer.remaining(at: context.date)))
-                                .font(.system(size: 26, weight: .light))
-                                .monospacedDigit()
-                                .minimumScaleFactor(0.7)
-                        }
-                        .foregroundStyle(Palette.timer)
-                        .lineLimit(1)
-                    }
-                    .frame(maxHeight: .infinity)
-                }
-            } else {
-                VStack(alignment: .leading, spacing: 12) {
-                    HStack(spacing: 6) {
-                        Image(systemName: "timer").font(.system(size: 13, weight: .semibold)).foregroundStyle(Palette.timer)
-                        Text("Таймер").font(.system(size: 13, weight: .medium)).foregroundStyle(Palette.primary)
-                    }
-                    HStack(spacing: 10) {
-                        ForEach([5, 15, 25], id: \.self) { minutes in
-                            Button { model.startTimer(minutes: minutes) } label: {
-                                VStack(spacing: 0) {
-                                    Text("\(minutes)").font(.system(size: 17, weight: .semibold)).monospacedDigit()
-                                    Text("мин").font(.system(size: 9, weight: .medium))
-                                }
-                                .foregroundStyle(Palette.timer)
-                                .frame(width: 48, height: 48)
-                                .background(Circle().fill(Palette.timer.opacity(0.2)))
-                                .contentShape(Circle())
-                            }
-                            .buttonStyle(PressDimStyle())
-                        }
-                    }
-                }
-            }
-        }
-        .padding(12)
-        .frame(maxWidth: .infinity, minHeight: 116, maxHeight: 116, alignment: .topLeading)
-        .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Palette.surface))
-    }
-}
-
-private struct RoundGlyphButton: View {
+private struct ControlCircle: View {
     let symbol: String
-    let tint: Color
+    let help: String
+    var active = false
+    var tint: Color = Palette.primary
+    var size: CGFloat = 44
     let action: () -> Void
 
     var body: some View {
         Button(action: action) {
             Image(systemName: symbol)
-                .font(.system(size: 14, weight: .semibold))
-                .foregroundStyle(tint)
-                .frame(width: 36, height: 36)
-                .background(Circle().fill(tint.opacity(0.2)))
+                .font(.system(size: size * 0.4, weight: .medium))
+                .foregroundStyle(active && tint == Palette.primary ? Color.black : Color.white)
+                .frame(width: size, height: size)
+                .background(Circle().fill(active ? tint : Color(white: 0.2)))
                 .contentShape(Circle())
         }
         .buttonStyle(PressDimStyle())
+        .help(help)
+        .animation(.easeOut(duration: 0.2), value: active)
+    }
+}
+
+private struct ControlsRow: View {
+    @ObservedObject var model: IslandModel
+    @State private var pickingTimer = false
+
+    var body: some View {
+        TimelineView(.periodic(from: .now, by: 1)) { context in
+            HStack(spacing: 10) {
+                ControlCircle(symbol: "record.circle", help: "Запись экрана на полку", active: model.screenRecordingSince != nil, tint: Palette.record) {
+                    ScreenRecorder.shared.toggle(model: model)
+                }
+                if let since = model.screenRecordingSince {
+                    status(clock(context.date.timeIntervalSince(since)), color: Palette.record)
+                }
+                ControlCircle(symbol: "waveform", help: "Диктофон на полку", active: model.voiceSince != nil, tint: Palette.record) {
+                    VoiceRecorder.shared.toggle(model: model)
+                }
+                if let since = model.voiceSince {
+                    Waveform(levels: Array(model.voiceLevels.suffix(10)), color: Palette.record, bar: 2.5, height: 20)
+                    status(clock(context.date.timeIntervalSince(since)), color: Palette.record)
+                }
+                ControlCircle(symbol: model.timer?.isPaused == true ? "play.fill" : (model.timer == nil ? "timer" : "pause.fill"),
+                              help: model.timer == nil ? "Таймер" : "Пауза таймера",
+                              active: model.timer != nil, tint: Palette.timer) {
+                    if model.timer != nil { model.timer?.togglePause() } else { withAnimation(.easeOut(duration: 0.2)) { pickingTimer.toggle() } }
+                }
+                if let timer = model.timer {
+                    status(clock(timer.remaining(at: context.date)), color: Palette.timer)
+                    ControlCircle(symbol: "xmark", help: "Остановить таймер", size: 30) { model.timer = nil }
+                } else if pickingTimer {
+                    ForEach([5, 15, 25], id: \.self) { minutes in
+                        Button {
+                            model.startTimer(minutes: minutes)
+                            pickingTimer = false
+                        } label: {
+                            Text("\(minutes)")
+                                .font(.system(size: 13, weight: .semibold))
+                                .monospacedDigit()
+                                .foregroundStyle(Palette.timer)
+                                .frame(width: 36, height: 36)
+                                .background(Circle().fill(Palette.timer.opacity(0.22)))
+                                .contentShape(Circle())
+                        }
+                        .buttonStyle(PressDimStyle())
+                        .help("\(minutes) мин")
+                        .transition(.opacity)
+                    }
+                }
+                ControlCircle(symbol: "cup.and.saucer.fill", help: "Экран не гаснет", active: model.awake.isOn) {
+                    model.keepAwake(hours: model.awake.isOn ? 0 : nil)
+                }
+                Spacer(minLength: 0)
+            }
+            .frame(height: 44)
+        }
+    }
+
+    private func status(_ text: String, color: Color) -> some View {
+        Text(text).font(.system(size: 15, weight: .medium)).foregroundStyle(color).monospacedDigit()
     }
 }
 
@@ -1907,5 +1893,184 @@ private struct AwakeRow: View {
         case .forever: return "Пока не выключите"
         case .until(let end, _): return "Ещё \(KeepAwake.left(end.timeIntervalSince(now), short: false))"
         }
+    }
+}
+
+extension Presentation {
+    var isCollapsed: Bool {
+        switch self {
+        case .notch, .compact: return true
+        case .flash(let flash): return !flash.isAlert
+        default: return false
+        }
+    }
+}
+
+struct SecondaryGlyph: View {
+    @ObservedObject var model: IslandModel
+    let compact: Presentation.Compact
+
+    var body: some View {
+        glyph
+            .contentShape(Rectangle())
+            .onTapGesture { model.open(compact) }
+    }
+
+    @ViewBuilder
+    private var glyph: some View {
+        switch compact {
+        case .agentsWaiting, .agents:
+            if let host = model.activeHosts.first { HostIcon(group: host, size: 18) }
+        case .screenRecording:
+            Image(systemName: "record.circle").font(.system(size: 15, weight: .semibold)).foregroundStyle(Palette.record)
+        case .voice:
+            Image(systemName: "waveform").font(.system(size: 13, weight: .semibold)).foregroundStyle(Palette.record)
+        case .timer:
+            if let timer = model.timer {
+                TimelineView(.periodic(from: .now, by: 1)) { context in
+                    Ring(progress: timer.remaining(at: context.date) / timer.total, size: 18, line: 2.5, color: Palette.timer)
+                }
+            }
+        case .music:
+            Image(systemName: "music.note")
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(model.musicTint.map(Color.init(nsColor:)) ?? Palette.primary)
+        case .awake:
+            Image(systemName: "cup.and.saucer.fill").font(.system(size: 12, weight: .semibold)).foregroundStyle(Palette.primary)
+        }
+    }
+}
+
+struct AlertView: View {
+    @ObservedObject var model: IslandModel
+    let flash: Flash
+
+    var body: some View {
+        HStack(spacing: 14) {
+            visual.frame(width: 48, height: 48)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title).font(.system(size: 15, weight: .semibold)).foregroundStyle(Palette.primary)
+                Text(subtitle).font(.system(size: 13)).foregroundStyle(Palette.secondary)
+            }
+            .lineLimit(1)
+            Spacer(minLength: 8)
+            trailing
+        }
+        .padding(.horizontal, 20)
+        .padding(.top, 8)
+        .padding(.bottom, 18)
+        .contentShape(Rectangle())
+        .onTapGesture { model.act(on: flash) }
+    }
+
+    @ViewBuilder
+    private var visual: some View {
+        switch flash {
+        case .headphones(_, let symbol, _):
+            Image(systemName: symbol).font(.system(size: 34, weight: .regular)).foregroundStyle(Palette.primary)
+        case .lowBattery(let percent):
+            Image(systemName: percent <= 10 ? "battery.0percent" : "battery.25percent")
+                .font(.system(size: 30)).foregroundStyle(Palette.record)
+        case .download(let url):
+            Image(nsImage: NSWorkspace.shared.icon(forFile: url.path)).resizable().frame(width: 48, height: 48)
+        case .eventSoon:
+            Image(systemName: "calendar").font(.system(size: 30)).foregroundStyle(Palette.record)
+        case .audioOutput:
+            Image(systemName: "hifispeaker.fill").font(.system(size: 28)).foregroundStyle(Palette.primary)
+        default:
+            EmptyView()
+        }
+    }
+
+    private var title: String {
+        switch flash {
+        case .headphones(let name, _, _): return name
+        case .lowBattery: return "Низкий заряд"
+        case .download(let url): return url.lastPathComponent
+        case .eventSoon(let title, _): return title
+        case .audioOutput(let name): return name
+        default: return ""
+        }
+    }
+
+    private var subtitle: String {
+        switch flash {
+        case .headphones: return "Подключены"
+        case .lowBattery: return "Подключите зарядку"
+        case .download: return "Загрузка завершена, нажмите, чтобы показать"
+        case .eventSoon(_, let minutes): return minutes <= 0 ? "Начинается сейчас" : "Через \(minutes) \(plural(minutes, "минуту", "минуты", "минут"))"
+        case .audioOutput: return "Звук переключён сюда"
+        default: return ""
+        }
+    }
+
+    @ViewBuilder
+    private var trailing: some View {
+        switch flash {
+        case .headphones(_, _, let parts):
+            HStack(spacing: 10) {
+                ForEach(parts.indices, id: \.self) { index in
+                    VStack(spacing: 4) {
+                        Ring(progress: Double(parts[index]) / 100, size: 28, line: 3)
+                        Text("\(parts[index])%").font(.system(size: 11)).foregroundStyle(Palette.secondary).monospacedDigit()
+                    }
+                }
+            }
+        case .lowBattery(let percent):
+            Text("\(percent)%").font(.system(size: 26, weight: .light)).foregroundStyle(Palette.record).monospacedDigit()
+        default:
+            EmptyView()
+        }
+    }
+}
+
+
+private struct IslandMenu: ViewModifier {
+    func body(content: Content) -> some View {
+        if Snapshots.active {
+            content
+        } else {
+            content.contextMenu {
+                Button("Настройки…") { SettingsController.shared.show() }
+                Divider()
+                Button("Выйти из Isle") { NSApp.terminate(nil) }
+            }
+        }
+    }
+}
+
+struct AgentGlyph: View {
+    let agent: AgentKind
+    let size: CGFloat
+
+    var body: some View {
+        if AppIcon.image(for: agent.bundleID) != nil {
+            AppIcon(bundleID: agent.bundleID, fallback: "", size: size)
+        } else {
+            let (r, g, b) = agent.tint
+            Image(systemName: agent.symbol)
+                .font(.system(size: size * 0.5, weight: .semibold))
+                .foregroundStyle(.white)
+                .frame(width: size, height: size)
+                .background(RoundedRectangle(cornerRadius: size * 0.23, style: .continuous).fill(Color(red: r, green: g, blue: b).gradient))
+        }
+    }
+}
+
+struct HostIcon: View {
+    let group: String
+    let size: CGFloat
+
+    var body: some View {
+        if group.hasPrefix("agent:"), let agent = AgentKind(rawValue: String(group.dropFirst(6))) {
+            AgentGlyph(agent: agent, size: size)
+        } else {
+            AppIcon(bundleID: group, fallback: "", size: size)
+        }
+    }
+
+    static func title(of group: String) -> String {
+        if group.hasPrefix("agent:"), let agent = AgentKind(rawValue: String(group.dropFirst(6))) { return agent.title }
+        return AppIcon.name(of: group) ?? group
     }
 }

@@ -1,10 +1,11 @@
-import Foundation
+import AppKit
 
 @MainActor
 enum AgentCenter {
     static let requestLifetime: TimeInterval = 290
 
-    static func handle(_ body: [String: Any], model: IslandModel, exchange: HookExchange) {
+    static func handle(_ raw: [String: Any], model: IslandModel, exchange: HookExchange) {
+        let body = AgentEvents.normalize(raw)
         let respond = exchange.respond
         let event = body["hook_event_name"] as? String ?? ""
         let agent = AgentKind(rawValue: body["_agent"] as? String ?? "") ?? .claude
@@ -45,7 +46,7 @@ enum AgentCenter {
             dropRequests(of: sessionID, model: model)
             let wasWorking: Bool = { if case .working = session.phase { return true } else { return false } }()
             session.phase = .idle(since: now)
-            if wasWorking { model.show(.agentDone(agent, project), for: 3) }
+            if wasWorking, Preferences.alert("agentDone") { model.show(.agentDone(agent, project), for: 3) }
         case "PermissionResolved":
             let requestID = body["request_id"] as? String
             for request in model.requests where request.sessionID == sessionID && request.requestID == requestID {
@@ -77,13 +78,14 @@ enum AgentCenter {
         }
 
         var request = PendingRequest(sessionID: sessionID, project: project, kind: kind, createdAt: Date()) { reply in
-            exchange.respond(encode(reply, input: input, suggestions: suggestions))
+            exchange.respond(encode(reply, input: input, suggestions: suggestions, agent: agent))
         }
         request.callKey = callKey(body)
         request.agent = agent
         request.requestID = body["request_id"] as? String
         request.host = body["_host"] as? String ?? model.sessions[sessionID]?.host
         model.requests.append(request)
+        if Preferences.bool("agents.sounds") { NSSound(named: "Tink")?.play() }
         let id = request.id
         exchange.onClose = {
             DispatchQueue.main.async { MainActor.assumeIsolated { model.discard(id) } }
@@ -106,7 +108,7 @@ enum AgentCenter {
         }
     }
 
-    static func encode(_ reply: HookReply, input: [String: Any], suggestions: [[String: Any]]) -> Data {
+    static func encode(_ reply: HookReply, input: [String: Any], suggestions: [[String: Any]], agent: AgentKind = .claude) -> Data {
         var decision: [String: Any]
         switch reply {
         case .passThrough:
@@ -122,6 +124,7 @@ enum AgentCenter {
             updated["answers"] = answers
             decision = ["behavior": "allow", "updatedInput": updated]
         }
+        if agent == .copilot { return (try? JSONSerialization.data(withJSONObject: decision)) ?? Data() }
         let output: [String: Any] = ["hookSpecificOutput": ["hookEventName": "PermissionRequest", "decision": decision]]
         return (try? JSONSerialization.data(withJSONObject: output)) ?? Data()
     }
@@ -147,5 +150,35 @@ enum AgentCenter {
             }
         }
         return tool
+    }
+}
+
+enum AgentEvents {
+    private static let names: [AgentKind: [String: String]] = [
+        .gemini: ["BeforeAgent": "UserPromptSubmit", "BeforeTool": "PreToolUse", "AfterTool": "PostToolUse", "AfterAgent": "Stop"],
+        .cursor: ["sessionStart": "SessionStart", "sessionEnd": "SessionEnd", "beforeSubmitPrompt": "UserPromptSubmit",
+                  "preToolUse": "PreToolUse", "postToolUse": "PostToolUse", "stop": "Stop"],
+        .copilot: ["sessionStart": "SessionStart", "sessionEnd": "SessionEnd", "userPromptSubmitted": "UserPromptSubmit",
+                   "preToolUse": "PreToolUse", "postToolUse": "PostToolUse", "permissionRequest": "PermissionRequest",
+                   "agentStop": "Stop", "notification": "Notification"],
+        .hermes: ["on_session_start": "SessionStart", "on_session_end": "SessionEnd", "on_session_finalize": "SessionEnd",
+                  "pre_llm_call": "UserPromptSubmit", "pre_tool_call": "PreToolUse", "post_tool_call": "PostToolUse",
+                  "agent_loop_stopped": "Stop"],
+    ]
+
+    static func normalize(_ raw: [String: Any]) -> [String: Any] {
+        var body = raw
+        let agent = AgentKind(rawValue: raw["_agent"] as? String ?? "") ?? .claude
+        let native = raw["_event"] as? String ?? raw["hook_event_name"] as? String ?? raw["hookEventName"] as? String ?? ""
+        body["hook_event_name"] = names[agent]?[native] ?? native
+        let aliases: [(from: String, to: String)] = [("sessionId", "session_id"), ("conversation_id", "session_id"), ("toolName", "tool_name"), ("toolArgs", "tool_input")]
+        for alias in aliases where body[alias.to] == nil {
+            if let value = body[alias.from] { body[alias.to] = value }
+        }
+        if let text = body["tool_input"] as? String, let parsed = (try? JSONSerialization.jsonObject(with: Data(text.utf8))) as? [String: Any] {
+            body["tool_input"] = parsed
+        }
+        if body["cwd"] == nil, let roots = body["workspace_roots"] as? [String], let first = roots.first { body["cwd"] = first }
+        return body
     }
 }

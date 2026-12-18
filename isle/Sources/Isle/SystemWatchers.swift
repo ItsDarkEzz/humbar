@@ -6,8 +6,10 @@ import IOKit.ps
 final class VolumeWatcher {
     private let onChange: (Float, Bool) -> Void
     private var device = AudioObjectID(kAudioObjectUnknown)
+    private var listeners: [(AudioObjectPropertyAddress, AudioObjectPropertyListenerBlock)] = []
     private var last: (Float, Bool)?
     private let queue = DispatchQueue.main
+    var onDeviceChange: ((_ name: String, _ bluetooth: Bool) -> Void)?
 
     init(onChange: @escaping (Float, Bool) -> Void) {
         self.onChange = onChange
@@ -24,12 +26,38 @@ final class VolumeWatcher {
         var id = AudioObjectID(kAudioObjectUnknown)
         var size = UInt32(MemoryLayout<AudioObjectID>.size)
         guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &address, 0, nil, &size, &id) == noErr, id != device else { return }
+        let previous = device
+        let switched = previous != AudioObjectID(kAudioObjectUnknown)
         device = id
+        if switched, let name = Self.name(of: id) { onDeviceChange?(name, Self.transport(of: id) == kAudioDeviceTransportTypeBluetooth) }
+        for (address, block) in listeners {
+            var property = address
+            AudioObjectRemovePropertyListenerBlock(previous, &property, queue, block)
+        }
+        listeners = []
         for selector in [kAudioHardwareServiceDeviceProperty_VirtualMainVolume, kAudioDevicePropertyMute] {
             var property = AudioObjectPropertyAddress(mSelector: selector, mScope: kAudioDevicePropertyScopeOutput, mElement: kAudioObjectPropertyElementMain)
-            AudioObjectAddPropertyListenerBlock(id, &property, queue) { [weak self] _, _ in self?.read(report: true) }
+            let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in self?.read(report: true) }
+            AudioObjectAddPropertyListenerBlock(id, &property, queue, block)
+            listeners.append((property, block))
         }
         read(report: false)
+    }
+
+    private static func name(of id: AudioObjectID) -> String? {
+        var address = AudioObjectPropertyAddress(mSelector: kAudioObjectPropertyName, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+        var name: Unmanaged<CFString>?
+        var size = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+        guard AudioObjectGetPropertyData(id, &address, 0, nil, &size, &name) == noErr else { return nil }
+        return name?.takeRetainedValue() as String?
+    }
+
+    private static func transport(of id: AudioObjectID) -> UInt32 {
+        var address = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyTransportType, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+        var value: UInt32 = 0
+        var size = UInt32(MemoryLayout<UInt32>.size)
+        AudioObjectGetPropertyData(id, &address, 0, nil, &size, &value)
+        return value
     }
 
     private func read(report: Bool) {
@@ -110,5 +138,73 @@ final class BatteryWatcher {
         let pluggedIn = last.map { !$0.onAC && battery.onAC } ?? false
         last = battery
         onChange(battery, pluggedIn)
+    }
+}
+
+final class DownloadsWatcher {
+    private var source: DispatchSourceFileSystemObject?
+    private var known: Set<String>?
+    private var pending: DispatchWorkItem?
+    private let folder = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask)[0]
+    private let worker = DispatchQueue(label: "isle.downloads", qos: .utility)
+    private let onFinished: (URL) -> Void
+    private static let partial: Set<String> = ["download", "crdownload", "part", "partial", "tmp", "opdownload"]
+
+    init(onFinished: @escaping (URL) -> Void) {
+        self.onFinished = onFinished
+    }
+
+    func start() {
+        worker.async { [weak self] in
+            guard let self else { return }
+            self.known = self.list().map { Set($0.map(\.lastPathComponent)) }
+            let descriptor = open(self.folder.path, O_EVTONLY)
+            guard descriptor >= 0 else { return }
+            let source = DispatchSource.makeFileSystemObjectSource(fileDescriptor: descriptor, eventMask: .write, queue: self.worker)
+            source.setEventHandler { [weak self] in self?.schedule() }
+            source.setCancelHandler { close(descriptor) }
+            source.resume()
+            self.source = source
+        }
+    }
+
+    private func list() -> [URL]? {
+        try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: [.fileSizeKey], options: [.skipsHiddenFiles])
+    }
+
+    private func schedule() {
+        pending?.cancel()
+        let item = DispatchWorkItem { [weak self] in self?.scan() }
+        pending = item
+        worker.asyncAfter(deadline: .now() + 1.2, execute: item)
+    }
+
+    private static func size(_ url: URL) -> Int {
+        (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+    }
+
+    private func scan() {
+        guard let files = list() else { return }
+        let names = Set(files.map(\.lastPathComponent))
+        guard let known else {
+            self.known = names
+            return
+        }
+        let fresh = files.filter { url in
+            let name = url.lastPathComponent
+            guard !known.contains(name), !Self.partial.contains(url.pathExtension.lowercased()) else { return false }
+            return !Self.partial.contains { names.contains("\(name).\($0)") }
+        }
+        var settled: [URL] = []
+        for url in fresh {
+            let first = Self.size(url)
+            Thread.sleep(forTimeInterval: 1)
+            if first > 0, Self.size(url) == first { settled.append(url) }
+        }
+        self.known = names.subtracting(fresh.filter { !settled.contains($0) }.map(\.lastPathComponent))
+        for url in settled {
+            DispatchQueue.main.async { self.onFinished(url) }
+        }
+        if settled.count < fresh.count { schedule() }
     }
 }

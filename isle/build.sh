@@ -22,8 +22,8 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>CFBundleName</key><string>Isle</string>
   <key>CFBundleExecutable</key><string>Isle</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>1.1.0</string>
-  <key>CFBundleVersion</key><string>9</string>
+  <key>CFBundleShortVersionString</key><string>1.2.0</string>
+  <key>CFBundleVersion</key><string>10</string>
   <key>LSMinimumSystemVersion</key><string>15.0</string>
   <key>LSUIElement</key><true/>
   <key>NSHighResolutionCapable</key><true/>
@@ -33,5 +33,14 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 </dict>
 </plist>
 PLIST
-codesign --force --deep --sign - "$APP"
+KEYCHAIN="$HOME/Library/Keychains/isle-signing.keychain-db"
+PASS_FILE="$HOME/Library/Application Support/Isle/signing-keychain-password"
+if [ -f "$KEYCHAIN" ] && [ -f "$PASS_FILE" ] \
+  && security unlock-keychain -p "$(cat "$PASS_FILE")" "$KEYCHAIN" \
+  && codesign --force --deep --keychain "$KEYCHAIN" --sign "Isle Local Signing" "$APP"; then
+  echo "signed with Isle Local Signing"
+else
+  echo "signing identity unavailable, using an ad-hoc signature" >&2
+  codesign --force --deep --sign - "$APP"
+fi
 echo "built $APP"

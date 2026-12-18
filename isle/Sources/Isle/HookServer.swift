@@ -14,15 +14,15 @@ final class HookServer {
     typealias Handler = (_ body: [String: Any], _ exchange: HookExchange) -> Void
 
     private let port: UInt16
-    private let token: String?
+    private let tokens: Set<String>
     private let handler: Handler
     private let queue = DispatchQueue(label: "isle.hooks")
     private var listener: NWListener?
     private let inFlight = DispatchGroup()
 
-    init(port: UInt16, token: String?, handler: @escaping Handler) {
+    init(port: UInt16, tokens: Set<String>, handler: @escaping Handler) {
         self.port = port
-        self.token = token
+        self.tokens = tokens
         self.handler = handler
     }
 
@@ -69,17 +69,23 @@ final class HookServer {
     }
 
     private func route(_ request: HTTPRequest, on connection: NWConnection) {
-        let agents = ["/hook": "claude", "/hook/opencode": "opencode"]
-        guard request.method == "POST", let agent = agents[request.path] else {
+        let parts = request.path.split(separator: "?", maxSplits: 1).map(String.init)
+        let path = parts.first ?? ""
+        let query = parts.count > 1 ? parts[1] : ""
+        let name = path == "/hook" ? "claude" : (path.hasPrefix("/hook/") ? String(path.dropFirst(6)) : "")
+        guard request.method == "POST", let agent = AgentKind(rawValue: name)?.rawValue else {
             return send(connection, status: "404 Not Found", body: Data("{}".utf8))
         }
-        if let token, request.headers["x-humbar-token"] != token {
+        if !tokens.contains(request.headers["x-humbar-token"] ?? "") {
             return send(connection, status: "401 Unauthorized", body: Data("{}".utf8))
         }
         guard var json = (try? JSONSerialization.jsonObject(with: request.body)) as? [String: Any] else {
             return send(connection, status: "400 Bad Request", body: Data("{}".utf8))
         }
         json["_agent"] = agent
+        if let event = query.split(separator: "&").first(where: { $0.hasPrefix("event=") })?.dropFirst(6) {
+            json["_event"] = String(event)
+        }
         if case .hostPort(_, let remote) = connection.endpoint, let session = json["session_id"] as? String,
            let host = HostResolver.host(session: "\(agent):\(session)", remotePort: remote.rawValue) {
             json["_host"] = host

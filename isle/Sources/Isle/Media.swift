@@ -48,6 +48,14 @@ final class MediaWatcher {
         process?.terminate()
     }
 
+    static func seek(to seconds: Double) {
+        guard let binary else { return }
+        let process = Process()
+        process.executableURL = binary
+        process.arguments = ["seek", String(format: "%.1f", max(0, seconds))]
+        try? process.run()
+    }
+
     static func send(_ command: String) {
         guard let binary else { return }
         let process = Process()
@@ -72,7 +80,7 @@ final class MediaWatcher {
         guard let title = payload["title"] as? String, !title.isEmpty else { return nil }
         let artwork = (payload["artworkData"] as? String).flatMap { Data(base64Encoded: $0) }.flatMap(NSImage.init(data:))
         let stamp = (payload["timestamp"] as? String).flatMap { ISO8601DateFormatter.fractional.date(from: $0) } ?? Date()
-        return NowPlaying(
+        var playing = NowPlaying(
             title: title,
             artist: payload["artist"] as? String ?? "",
             sourceBundleID: payload["parentApplicationBundleIdentifier"] as? String ?? payload["bundleIdentifier"] as? String,
@@ -82,5 +90,28 @@ final class MediaWatcher {
             elapsed: payload["elapsedTime"] as? Double ?? 0,
             elapsedAt: stamp
         )
+        playing.tint = artwork.flatMap(tint(of:))
+        return playing
+    }
+
+    static func tint(of image: NSImage) -> NSColor? {
+        guard let cg = image.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return nil }
+        let side = 12
+        var pixels = [UInt8](repeating: 0, count: side * side * 4)
+        let drawn = pixels.withUnsafeMutableBytes { buffer -> Bool in
+            guard let context = CGContext(data: buffer.baseAddress, width: side, height: side, bitsPerComponent: 8, bytesPerRow: side * 4,
+                                          space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return false }
+            context.draw(cg, in: CGRect(x: 0, y: 0, width: side, height: side))
+            return true
+        }
+        guard drawn else { return nil }
+        var best: (score: CGFloat, color: NSColor)?
+        for index in stride(from: 0, to: pixels.count, by: 4) {
+            let color = NSColor(srgbRed: CGFloat(pixels[index]) / 255, green: CGFloat(pixels[index + 1]) / 255, blue: CGFloat(pixels[index + 2]) / 255, alpha: 1)
+            let score = color.saturationComponent * (0.4 + color.brightnessComponent)
+            if color.brightnessComponent > 0.25, score > (best?.score ?? 0.12) { best = (score, color) }
+        }
+        guard let color = best?.color else { return nil }
+        return NSColor(hue: color.hueComponent, saturation: min(color.saturationComponent, 0.8), brightness: max(color.brightnessComponent, 0.85), alpha: 1)
     }
 }

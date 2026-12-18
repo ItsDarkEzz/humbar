@@ -22,7 +22,7 @@ enum Snapshots {
                 Color.black.frame(width: metrics.width, height: metrics.height)
                 IslandView(model: model, metrics: metrics)
             }
-            .frame(width: 760, height: height)
+            .frame(width: 960, height: height)
             let renderer = ImageRenderer(content: stage)
             renderer.scale = 2
             guard let image = renderer.cgImage else { return print("render failed: \(name)") }
@@ -49,6 +49,20 @@ enum Snapshots {
         scene("07-brightness") { model in model.flash = .brightness(0.4) }
         scene("08-charging") { model in model.flash = .charging(82) }
         scene("08b-awake") { model in model.awake = .until(Date().addingTimeInterval(3540), hours: 1) }
+        scene("22-alert-airpods", height: 200) { model in model.flash = .headphones(name: "AirPods Pro", symbol: "airpods.pro", parts: [74, 71, 40]) }
+        scene("23-alert-battery", height: 200) { model in model.flash = .lowBattery(10) }
+        scene("24-alert-event", height: 200) { model in model.flash = .eventSoon(title: "Созвон с заказчиком", minutes: 5) }
+        scene("25-alert-output", height: 200) { model in model.flash = .audioOutput("Студийный дисплей") }
+        scene("27-split-agent", height: 96) { model in
+            model.music = music
+            model.music?.playing = true
+            model.sessions = ["claude:a": AgentSession(id: "claude:a", agent: .claude, project: "isle", phase: .working(since: Date()), lastEvent: Date(), host: "dev.bb.desktop")]
+        }
+        scene("26-split", height: 96) { model in
+            model.music = music
+            model.music?.playing = true
+            model.timer = RunningTimer(total: 300, endsAt: Date().addingTimeInterval(179))
+        }
         scene("09-agent-done") { model in model.flash = .agentDone(.claude, "isle") }
         scene("10-permission", height: 260) { model in
             model.sessions = ["a": session("a", "isle", .waiting)]
@@ -133,7 +147,7 @@ enum Snapshots {
             ]
         }
         hub(.shortcuts, "20-tab-shortcuts") { model in model.shortcutNames = ["Shazam", "CarPlay"] }
-        hub(.devices, "21-tab-devices") { model in
+        hub(.power, "21-tab-power") { model in
             model.awake = .until(Date().addingTimeInterval(3 * 3600 - 60), hours: 3)
             model.battery = Battery(percent: 82, charging: true, onAC: true)
             model.devices = [DeviceBattery(name: "AirPods Pro", symbol: "airpods", parts: [("Л", 74), ("П", 71), ("Кейс", 40)])]
@@ -193,7 +207,7 @@ enum SelfTest {
 
         send(["hook_event_name": "UserPromptSubmit", "prompt": "hi"])
         check(reply?.isEmpty == true, "plain events answer with an empty body")
-        check(model.presentation == .compact(.agents(working: 1, waiting: 0)), "a prompt shows the agent compact")
+        check(model.presentation == .compact(.agents(working: 1), secondary: nil), "a prompt shows the agent compact")
 
         reply = nil
         let suggestion: [String: Any] = ["type": "addRules", "rules": [["toolName": "Bash", "ruleContent": "npm test"]], "behavior": "allow", "destination": "localSettings"]
@@ -249,6 +263,98 @@ enum SelfTest {
         check(model.presentation == .notch, "an idle session leaves only the notch")
         send(["hook_event_name": "SessionEnd", "reason": "other"])
         check(model.sessions.isEmpty, "SessionEnd forgets the session")
+
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("isle-hooks-\(UUID().uuidString)")
+        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let settingsFile = folder.appendingPathComponent("settings.json")
+        let seeded: [String: Any] = ["model": "opus", "hooks": [
+            "Stop": [["matcher": "*", "hooks": [["type": "http", "url": ClaudeHooks.url, "headers": ["X-Humbar-Token": "humbar"]]]]],
+            "PreToolUse": [["hooks": [["type": "command", "command": "echo other"]]]],
+        ]]
+        try? JSONSerialization.data(withJSONObject: seeded).write(to: settingsFile)
+        let hooks = ClaudeHooks(file: settingsFile, token: "isle-test", accepted: ["isle-test"])
+        func ourHooks(_ event: String) -> [[String: Any]] {
+            let json = (try? JSONSerialization.jsonObject(with: Data(contentsOf: settingsFile))) as? [String: Any]
+            let entries = (json?["hooks"] as? [String: Any])?[event] as? [[String: Any]] ?? []
+            return entries.flatMap { $0["hooks"] as? [[String: Any]] ?? [] }.filter { $0["url"] as? String == ClaudeHooks.url }
+        }
+        check(!hooks.connected, "settings with a partial set of hooks are not connected")
+        try? hooks.connect()
+        check(hooks.connected, "connect adds every Claude Code event")
+        check(ourHooks("Stop").count == 1 && (ourHooks("Stop").first?["headers"] as? [String: String])?["X-Humbar-Token"] == "isle-test", "connect replaces a hook whose token the island no longer accepts")
+        check(ourHooks("PermissionRequest").first?["timeout"] as? Int == 310, "permission requests get the long timeout")
+        let afterFirst = try? Data(contentsOf: settingsFile)
+        try? hooks.connect()
+        check((try? Data(contentsOf: settingsFile)) == afterFirst, "connecting twice changes nothing")
+        try? hooks.disconnect()
+        check(ourHooks("Stop").isEmpty && ourHooks("PreToolUse").isEmpty, "disconnect removes every hook pointing at the island")
+        let remaining = (try? JSONSerialization.jsonObject(with: Data(contentsOf: settingsFile))) as? [String: Any]
+        check(remaining?["model"] as? String == "opus" && ((remaining?["hooks"] as? [String: Any])?["PreToolUse"] as? [[String: Any]])?.count == 1, "other settings and hooks stay")
+        let backups = (try? FileManager.default.contentsOfDirectory(atPath: folder.path))?.filter { $0.hasPrefix("settings.json.isle-backup-") } ?? []
+        check(!backups.isEmpty, "a backup is written before changing settings")
+        try? Data("{ broken".utf8).write(to: settingsFile)
+        let brokenBefore = try? Data(contentsOf: settingsFile)
+        var refused = false
+        do { try hooks.connect() } catch { refused = true }
+        check(refused && (try? Data(contentsOf: settingsFile)) == brokenBefore, "an unreadable settings file is left untouched")
+        try? FileManager.default.removeItem(at: folder)
+
+        let gemini = AgentEvents.normalize(["_agent": "gemini", "_event": "BeforeTool", "session_id": "g", "tool_name": "run_shell_command"])
+        check(gemini["hook_event_name"] as? String == "PreToolUse", "Gemini BeforeTool becomes PreToolUse")
+        let copilot = AgentEvents.normalize(["_agent": "copilot", "_event": "permissionRequest", "sessionId": "c", "toolName": "bash", "toolArgs": "{\"command\":\"ls\"}"])
+        check(copilot["hook_event_name"] as? String == "PermissionRequest" && copilot["session_id"] as? String == "c"
+              && (copilot["tool_input"] as? [String: Any])?["command"] as? String == "ls", "Copilot camelCase fields are normalised")
+        let hermes = AgentEvents.normalize(["_agent": "hermes", "hook_event_name": "agent_loop_stopped", "session_id": "h"])
+        check(hermes["hook_event_name"] as? String == "Stop", "Hermes agent_loop_stopped becomes Stop")
+        let cursor = AgentEvents.normalize(["_agent": "cursor", "_event": "beforeSubmitPrompt", "conversation_id": "k", "workspace_roots": ["/tmp/proj"]])
+        check(cursor["session_id"] as? String == "k" && cursor["cwd"] as? String == "/tmp/proj", "Cursor conversation and workspace map to session and cwd")
+        let copilotAnswer = (try? JSONSerialization.jsonObject(with: AgentCenter.encode(.allow, input: [:], suggestions: [], agent: .copilot))) as? [String: Any]
+        check(copilotAnswer?["behavior"] as? String == "allow" && copilotAnswer?["hookSpecificOutput"] == nil, "Copilot gets its own permission answer shape")
+
+        func agentFile(_ id: AgentKind, _ seed: [String: Any]) -> (ClaudeHooks, URL)? {
+            guard let integration = AgentIntegration.all.first(where: { $0.agent == id }), case .hooks(_, let spec) = integration.method else { return nil }
+            let file = folder.appendingPathComponent("\(id.rawValue).json")
+            try? JSONSerialization.data(withJSONObject: seed).write(to: file)
+            return (ClaudeHooks(file: file, token: "isle-test", accepted: ["isle-test"], spec: spec), file)
+        }
+        func read(_ file: URL) -> [String: Any] { ((try? JSONSerialization.jsonObject(with: Data(contentsOf: file))) as? [String: Any]) ?? [:] }
+        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        if let (codex, file) = agentFile(.codex, ["hooks": ["Stop": [["hooks": [["type": "command", "command": "notify-send done"]]]]]]) {
+            try? codex.connect()
+            let hooks = read(file)["hooks"] as? [String: Any]
+            let permission = ((hooks?["PermissionRequest"] as? [[String: Any]])?.first?["hooks"] as? [[String: Any]])?.first
+            check(codex.connected && (permission?["command"] as? String)?.contains("isle-hook' codex PermissionRequest") == true && permission?["timeout"] as? Int == 310, "Codex gets command hooks through the bridge")
+            try? codex.disconnect()
+            check(!codex.connected && ((read(file)["hooks"] as? [String: Any])?["Stop"] as? [[String: Any]])?.count == 1, "Codex disconnect keeps the user's own Stop hook")
+        }
+        if let (cursorHooks, file) = agentFile(.cursor, ["hooks": ["stop": [["command": "./mine.sh"]]]]) {
+            try? cursorHooks.connect()
+            let saved = read(file)
+            let stop = (saved["hooks"] as? [String: Any])?["stop"] as? [[String: Any]]
+            check(saved["version"] as? Int == 1 && stop?.count == 2 && stop?.last?["command"] as? String != nil, "Cursor hooks are flat entries next to the user's own")
+            try? cursorHooks.disconnect()
+            check(((read(file)["hooks"] as? [String: Any])?["stop"] as? [[String: Any]])?.first?["command"] as? String == "./mine.sh", "Cursor disconnect leaves the user's hook")
+        }
+        if let (copilotHooks, file) = agentFile(.copilot, [:]) {
+            try? copilotHooks.connect()
+            let entry = ((read(file)["hooks"] as? [String: Any])?["permissionRequest"] as? [[String: Any]])?.first
+            check(entry?["type"] as? String == "command" && (entry?["bash"] as? String)?.contains("copilot permissionRequest") == true && entry?["timeoutSec"] as? Int == 300, "Copilot hooks use bash and timeoutSec")
+        }
+        let realHermes = HermesHooks.file
+        HermesHooks.file = folder.appendingPathComponent("config.yaml")
+        let original = "model: hermes-4\nprofile: default\n"
+        try? original.write(to: HermesHooks.file, atomically: true, encoding: .utf8)
+        try? HermesHooks.connect()
+        let added = (try? String(contentsOf: HermesHooks.file, encoding: .utf8)) ?? ""
+        check(HermesHooks.connected && added.hasPrefix(original) && added.contains("pre_tool_call:"), "Hermes gets an isle block appended to config.yaml")
+        try? HermesHooks.disconnect()
+        check((try? String(contentsOf: HermesHooks.file, encoding: .utf8)) == original, "Hermes disconnect restores the file exactly")
+        try? "hooks:\n  pre_tool_call: []\n".write(to: HermesHooks.file, atomically: true, encoding: .utf8)
+        var hermesRefused = false
+        do { try HermesHooks.connect() } catch { hermesRefused = true }
+        check(hermesRefused && (try? String(contentsOf: HermesHooks.file, encoding: .utf8)) == "hooks:\n  pre_tool_call: []\n", "Hermes with its own hooks section is left untouched")
+        HermesHooks.file = realHermes
+        try? FileManager.default.removeItem(at: folder)
 
         let request = HTTPRequest(Data("POST /hook HTTP/1.1\r\nX-Humbar-Token: t\r\nContent-Length: 2\r\n\r\n{}".utf8))
         check(request?.headers["x-humbar-token"] == "t" && request?.body == Data("{}".utf8), "HTTP parser reads headers and body")

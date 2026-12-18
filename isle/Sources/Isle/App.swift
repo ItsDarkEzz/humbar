@@ -1,25 +1,60 @@
 import AppKit
+import Combine
 import SwiftUI
+
+final class IslandPanel: NSPanel {
+    override var canBecomeKey: Bool { true }
+}
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
     let model = IslandModel()
     private var panel: NSPanel!
+    private var subscriptions: Set<AnyCancellable> = []
     private var metrics = NotchMetrics()
     private var islandRect: CGRect = .zero
     private var pollTimer: Timer?
+    private var outsideClicks: Any?
     private var pollInterval: TimeInterval = 0
     private var pendingHover: (value: Bool, since: Date)?
     private var idleDragCount = NSPasteboard(name: .drag).changeCount
     private var lastInside: Bool?
     private var dragFromIsland: Bool?
+    private var wasButtonDown = false
     private var server: HookServer?
     private var media: MediaWatcher?
     private var volume: VolumeWatcher?
     private var brightness: BrightnessWatcher?
     private var battery: BatteryWatcher?
+    private var downloads: DownloadsWatcher?
+    private var lastBatteryPercent: Int?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main) { [weak self] note in
+            let bundle = (note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)?.bundleIdentifier
+            MainActor.assumeIsolated { self?.model.frontmost = bundle }
+        }
+        NotificationCenter.default.addObserver(forName: UserDefaults.didChangeNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.applyPreferences() }
+        }
+        model.$pinned.removeDuplicates().sink { [weak self] pinned in
+            guard let self, self.panel != nil else { return }
+            if pinned {
+                self.panel.makeKey()
+                self.watchOutsideClicks()
+            } else {
+                self.stopWatchingOutsideClicks()
+                if self.panel.isKeyWindow {
+                    self.panel.orderOut(nil)
+                    self.panel.orderFrontRegardless()
+                }
+            }
+        }.store(in: &subscriptions)
+        NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            guard event.keyCode == 53, let self, self.model.pinned, event.window === self.panel else { return event }
+            self.model.pinned = false
+            return nil
+        }
         buildPanel()
         layout()
         NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [weak self] _ in
@@ -27,12 +62,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         trackMouse()
         startServices()
+        guard ProcessInfo.processInfo.environment["ISLE_DEBUG"] == "1" else { return }
         DistributedNotificationCenter.default().addObserver(forName: Notification.Name("local.isle.capture"), object: nil, queue: .main) { [weak self] note in
             let tab = (note.object as? String).flatMap(HubTab.init(rawValue:))
             MainActor.assumeIsolated {
                 guard let self else { return }
-                if let tab {
+                if let pane = (note.object as? String)?.split(separator: ":").dropFirst().first, (note.object as? String)?.hasPrefix("settings:") == true {
+                    SettingsController.shared.capture(pane: String(pane))
+                } else if note.object as? String == "close" {
+                    self.model.pinned = false
+                } else if let tab {
                     self.model.hubTab = tab
+                    self.model.pinned = true
                 } else {
                     self.captureWindow()
                 }
@@ -41,7 +82,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func buildPanel() {
-        panel = NSPanel(contentRect: CGRect(x: 0, y: 0, width: 760, height: 640), styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        panel = IslandPanel(contentRect: CGRect(x: 0, y: 0, width: 900, height: 640), styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         panel.isOpaque = false
         panel.backgroundColor = .clear
         panel.hasShadow = false
@@ -90,6 +131,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         Log.write("captured \(url.path)")
     }
 
+    private func watchOutsideClicks() {
+        guard outsideClicks == nil else { return }
+        outsideClicks = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, self.model.pinned, self.dragFromIsland != true else { return }
+                let frame = self.panel.frame
+                let island = CGRect(x: frame.minX + self.islandRect.minX, y: frame.maxY - self.islandRect.maxY, width: self.islandRect.width, height: self.islandRect.height)
+                if !island.insetBy(dx: -8, dy: -8).contains(NSEvent.mouseLocation) { self.model.pinned = false }
+            }
+        }
+    }
+
+    private func stopWatchingOutsideClicks() {
+        if let outsideClicks { NSEvent.removeMonitor(outsideClicks) }
+        outsideClicks = nil
+    }
+
+    private func applyPreferences() {
+        guard panel != nil else { return }
+        let sharing: NSWindow.SharingType = Preferences.bool("hideFromCapture") ? .none : .readOnly
+        if panel.sharingType != sharing { panel.sharingType = sharing }
+    }
+
     private func trackMouse() {
         schedulePoll(every: 0.25)
     }
@@ -127,12 +191,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let passThrough = !(inside || targeting)
         if panel.ignoresMouseEvents != passThrough { panel.ignoresMouseEvents = passThrough }
         let near = island.insetBy(dx: -160, dy: -160).contains(mouse)
-        schedulePoll(every: near || buttonDown || model.hovering || model.dropTargeting ? 0.05 : 0.25)
+        schedulePoll(every: near || buttonDown || model.hovering || model.pinned || model.dropTargeting ? 0.05 : 0.25)
         if inside != lastInside {
             lastInside = inside
             Log.write("inside \(inside) mouse \(mouse) island \(island)")
         }
 
+        let outside = !island.insetBy(dx: -8, dy: -8).contains(mouse)
+        if model.pinned, buttonDown, outside, dragFromIsland != true, !wasButtonDown { model.pinned = false }
+        wasButtonDown = buttonDown
         guard !(buttonDown && model.hovering && !inside) else { return }
         if inside == model.hovering {
             pendingHover = nil
@@ -146,13 +213,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func startServices() {
+        applyPreferences()
+        Shelf.prune(olderThan: Preferences.int("shelf.keepDays"))
         model.reloadShelf()
         Sections.clipboard.start(model: model)
         let env = ProcessInfo.processInfo.environment
         let port = UInt16(env["ISLE_PORT"] ?? "") ?? 47431
-        let tokenFile = URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library/Application Support/Humbar/hook-token")
-        let token = env["ISLE_TOKEN"] ?? (try? String(contentsOf: tokenFile, encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines)
-        server = HookServer(port: port, token: token) { [weak self] body, exchange in
+        let tokens = env["ISLE_TOKEN"].map { Set([$0]) } ?? HookTokens.accepted
+        server = HookServer(port: port, tokens: tokens) { [weak self] body, exchange in
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
                     guard let model = self?.model else { return exchange.respond(Data()) }
@@ -163,21 +231,39 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         server?.start()
 
         media = MediaWatcher { [weak self] playing in
-            MainActor.assumeIsolated { self?.model.music = playing }
+            MainActor.assumeIsolated {
+                let hidden = Preferences.bool("music.hideBrowsers") && Preferences.browsers.contains(playing?.sourceBundleID ?? "")
+                self?.model.music = hidden ? nil : playing
+            }
         }
         media?.start()
         volume = VolumeWatcher { [weak self] value, muted in
-            MainActor.assumeIsolated { self?.model.show(.volume(value, muted: muted)) }
+            MainActor.assumeIsolated { if Preferences.alert("levels") { self?.model.show(.volume(value, muted: muted)) } }
+        }
+        volume?.onDeviceChange = { [weak self] name, bluetooth in
+            MainActor.assumeIsolated { self?.outputChanged(to: name, bluetooth: bluetooth) }
         }
         volume?.start()
+        if Preferences.alert("downloads") {
+            downloads = DownloadsWatcher { [weak self] url in
+                MainActor.assumeIsolated { self?.model.show(.download(url), for: 4) }
+            }
+            downloads?.start()
+        }
         brightness = BrightnessWatcher { [weak self] value in
-            MainActor.assumeIsolated { self?.model.show(.brightness(value)) }
+            MainActor.assumeIsolated { if Preferences.alert("levels") { self?.model.show(.brightness(value)) } }
         }
         brightness?.start()
         battery = BatteryWatcher { [weak self] state, pluggedIn in
             MainActor.assumeIsolated {
-                self?.model.battery = state
-                if pluggedIn { self?.model.show(.charging(state.percent), for: 2.4) }
+                guard let self else { return }
+                self.model.battery = state
+                if pluggedIn, Preferences.alert("charging") { self.model.show(.charging(state.percent), for: 2.4) }
+                if let previous = self.lastBatteryPercent, !state.onAC, Preferences.alert("battery"),
+                   [20, 10].contains(where: { previous > $0 && state.percent <= $0 }) {
+                    self.model.show(.lowBattery(state.percent), for: 5)
+                }
+                self.lastBatteryPercent = state.percent
             }
         }
         battery?.start()
@@ -195,16 +281,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 try? await Task.sleep(for: .seconds(wait), tolerance: .milliseconds(100))
                 guard let self else { return }
                 self.model.expireSessions()
+                Sections.checkUpcoming(self.model)
                 if case .until(let end, _) = self.model.awake, end <= Date() { self.model.awake = .off }
                 guard let timer = self.model.timer, !timer.isPaused, timer.remaining(at: Date()) <= 0 else { continue }
                 self.model.timer = nil
-                NSSound(named: "Glass")?.play()
+                NSSound(named: Preferences.string("timer.sound"))?.play()
             }
         }
     }
 
+    private func outputChanged(to name: String, bluetooth: Bool) {
+        guard Preferences.alert("audio") else { return }
+        guard bluetooth else { return model.show(.audioOutput(name), for: 3) }
+        Task { @MainActor in
+            let json = await Task.detached { Sections.run("/usr/sbin/system_profiler", ["SPBluetoothDataType", "-json"]) }.value
+            let devices = Sections.parseBluetooth(Data(json.utf8))
+            self.model.devices = devices
+            let match = devices.first { $0.name == name } ?? devices.first { name.contains($0.name) || $0.name.contains(name) }
+            let symbol = match?.symbol == "airpods" || name.lowercased().contains("airpods") ? "airpods.pro" : "headphones"
+            self.model.show(.headphones(name: name, symbol: symbol, parts: match?.parts.map(\.percent) ?? []), for: 4)
+        }
+    }
+
     private func refreshUsage() async {
-        if let limits = await Task.detached(operation: { await UsageSource.limits() }).value {
+        if !Preferences.bool("agents.limits") {
+            model.usage.fiveHour = nil
+            model.usage.week = nil
+        } else if let limits = await Task.detached(operation: { await UsageSource.limits() }).value {
             model.usage.fiveHour = limits.0
             model.usage.week = limits.1
             model.usage.updatedAt = Date()
@@ -222,6 +325,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 @main
 enum Main {
     static func main() {
+        Preferences.register()
         let arguments = CommandLine.arguments
         if let flag = arguments.firstIndex(of: "--snapshot"), arguments.count > flag + 1 {
             MainActor.assumeIsolated { Snapshots.render(to: URL(fileURLWithPath: arguments[flag + 1])) }

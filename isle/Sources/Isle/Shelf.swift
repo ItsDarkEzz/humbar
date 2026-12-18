@@ -69,6 +69,15 @@ enum Shelf {
         return (try? FileManager.default.copyItem(at: source, to: target)) == nil ? nil : target
     }
 
+    static func prune(olderThan days: Int) {
+        guard days > 0 else { return }
+        let limit = Date().addingTimeInterval(-Double(days) * 86_400)
+        for url in load() {
+            let created = (try? url.resourceValues(forKeys: [.creationDateKey]).creationDate) ?? Date()
+            if created < limit { remove(url) }
+        }
+    }
+
     static func remove(_ url: URL) {
         try? FileManager.default.trashItem(at: url, resultingItemURL: nil)
     }
