@@ -55,6 +55,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self.model.pinned = false
             return nil
         }
+        SettingsController.shared.onShow = { [weak self] in self?.model.pinned = false }
         buildPanel()
         layout()
         NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [weak self] _ in

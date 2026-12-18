@@ -372,7 +372,10 @@ final class SettingsController {
         }
     }
 
+    var onShow: (() -> Void)?
+
     func show() {
+        onShow?()
         if window == nil {
             let window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 640, height: 440), styleMask: [.titled, .closable, .fullSizeContentView], backing: .buffered, defer: false)
             window.title = "Настройки Isle"
@@ -399,12 +402,23 @@ struct SettingsView: View {
 
         var id: String { rawValue }
 
+        var app: String? {
+            switch self {
+            case .music: return "com.apple.Music"
+            case .agents: return "com.apple.Terminal"
+            case .shelf: return "com.apple.finder"
+            case .timer: return "com.apple.clock"
+            case .system: return "com.apple.systempreferences"
+            default: return nil
+            }
+        }
+
         var symbol: String {
             switch self {
-            case .island: return "capsule.fill"
+            case .island: return "menubar.rectangle"
             case .alerts: return "bell.badge.fill"
             case .music: return "music.note"
-            case .agents: return "sparkles"
+            case .agents: return "terminal.fill"
             case .shelf: return "tray.full.fill"
             case .timer: return "timer"
             case .system: return "gearshape.fill"
@@ -432,11 +446,15 @@ struct SettingsView: View {
                 Label {
                     Text(pane.rawValue)
                 } icon: {
-                    Image(systemName: pane.symbol)
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(.white)
-                        .frame(width: 22, height: 22)
-                        .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(pane.color.gradient))
+                    if let app = pane.app, AppIcon.image(for: app) != nil {
+                        AppIcon(bundleID: app, fallback: "", size: 22)
+                    } else {
+                        Image(systemName: pane.symbol)
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .frame(width: 22, height: 22)
+                            .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(pane.color.gradient))
+                    }
                 }
                 .tag(pane)
             }

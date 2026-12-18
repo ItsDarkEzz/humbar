@@ -14,7 +14,7 @@ enum Palette {
 }
 
 struct NotchMetrics: Equatable {
-    static let hubWidth: CGFloat = 820
+    static let hubWidth: CGFloat = 880
     static var compactSide: CGFloat { CGFloat(Preferences.double("compactSide")) }
     var width: CGFloat = 185
     var height: CGFloat = 32
@@ -1189,7 +1189,11 @@ private struct TabsBand: View {
         HStack(spacing: 0) {
             group(Array(tabs.prefix(3))).frame(maxWidth: .infinity, alignment: .leading)
             Color.clear.frame(width: notch.width + 16)
-            group(Array(tabs.suffix(3))).frame(maxWidth: .infinity, alignment: .trailing)
+            HStack(spacing: 4) {
+                group(Array(tabs.suffix(3)))
+                SettingsGear()
+            }
+            .frame(maxWidth: .infinity, alignment: .trailing)
         }
         .frame(height: notch.height)
     }
@@ -2072,5 +2076,25 @@ struct HostIcon: View {
     static func title(of group: String) -> String {
         if group.hasPrefix("agent:"), let agent = AgentKind(rawValue: String(group.dropFirst(6))) { return agent.title }
         return AppIcon.name(of: group) ?? group
+    }
+}
+
+private struct SettingsGear: View {
+    @State private var hovering = false
+
+    var body: some View {
+        Button {
+            SettingsController.shared.show()
+        } label: {
+            Image(systemName: "gearshape.fill")
+                .font(.system(size: 13, weight: .medium))
+                .foregroundStyle(hovering ? Palette.primary : Palette.muted)
+                .frame(width: 24, height: 24)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(PressDimStyle())
+        .onHover { hovering = $0 }
+        .help("Настройки Isle")
+        .animation(.easeOut(duration: 0.15), value: hovering)
     }
 }
