@@ -78,29 +78,62 @@ final class VolumeWatcher {
 
 final class BrightnessWatcher {
     private typealias Getter = @convention(c) (CGDirectDisplayID, UnsafeMutablePointer<Float>) -> Int32
+    private typealias Register = @convention(c) (CGDirectDisplayID, UnsafeRawPointer?, CFNotificationCallback) -> Int32
     private let getter: Getter?
+    private let register: Register?
     private var last: Float?
     private var timer: Timer?
     private let onChange: (Float) -> Void
+    /// The DisplayServices callback carries no context pointer we own, so it reaches the watcher through this.
+    private static weak var current: BrightnessWatcher?
 
     init(onChange: @escaping (Float) -> Void) {
         self.onChange = onChange
         let handle = dlopen("/System/Library/PrivateFrameworks/DisplayServices.framework/DisplayServices", RTLD_LAZY)
         getter = dlsym(handle, "DisplayServicesGetBrightness").map { unsafeBitCast($0, to: Getter.self) }
+        register = dlsym(handle, "DisplayServicesRegisterForBrightnessChangeNotifications").map { unsafeBitCast($0, to: Register.self) }
     }
 
     func start() {
-        guard getter != nil else { return }
-        let timer = Timer(timeInterval: 0.33, repeats: true) { [weak self] _ in self?.poll() }
+        guard let getter else { return }
+        let display = CGMainDisplayID()
+        var value: Float = 0
+        if getter(display, &value) == 0 { last = value }
+        Self.current = self
+        // Push notifications cost nothing while the brightness stays put; polling is only the fallback.
+        if let register, register(display, UnsafeRawPointer(bitPattern: UInt(display)), { _, _, _, _, info in
+            let raw = (info as NSDictionary?)?["value"]
+            let value = (raw as? NSNumber)?.floatValue ?? (raw as? String).flatMap(Float.init)
+            DispatchQueue.main.async { BrightnessWatcher.current?.pushed(value) }
+        }) == 0 { return }
+        let timer = Timer(timeInterval: 0.33, repeats: true) { [weak self] _ in self?.report(nil) }
         timer.tolerance = 0.07
         RunLoop.main.add(timer, forMode: .common)
         self.timer = timer
     }
 
-    private func poll() {
-        guard let getter else { return }
+    private var latest: Float?
+    private var window: DispatchWorkItem?
+
+    /// Keyboard changes arrive as a ramp of tiny steps; judge them the way the old 3 Hz poll did,
+    /// once per window, and only while notifications keep coming.
+    private func pushed(_ value: Float?) {
+        latest = value
+        guard window == nil else { return }
+        let item = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.window = nil
+            self.report(self.latest)
+        }
+        window = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.33, execute: item)
+    }
+
+    private func report(_ pushed: Float?) {
         var value: Float = 0
-        guard getter(CGMainDisplayID(), &value) == 0 else { return }
+        if let pushed { value = pushed } else {
+            guard let getter, getter(CGMainDisplayID(), &value) == 0 else { return }
+        }
         defer { last = value }
         if let last, abs(last - value) >= 0.03, CGDisplayIsAsleep(CGMainDisplayID()) == 0 { onChange(value) }
     }
@@ -145,14 +178,18 @@ final class DownloadsWatcher {
     private var source: DispatchSourceFileSystemObject?
     private var known: Set<String>?
     private var pending: DispatchWorkItem?
-    private let folder = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask)[0]
+    private let folder: URL
     private let worker = DispatchQueue(label: "isle.downloads", qos: .utility)
     private let onFinished: (URL) -> Void
     private static let partial: Set<String> = ["download", "crdownload", "part", "partial", "tmp", "opdownload"]
 
-    init(onFinished: @escaping (URL) -> Void) {
+    init(folder: URL? = nil, onFinished: @escaping (URL) -> Void) {
+        self.folder = folder ?? FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask)[0]
         self.onFinished = onFinished
     }
+
+    /// True when no file is waiting for another size check, i.e. no rescan is scheduled.
+    var idle: Bool { worker.sync { watching.isEmpty && pending == nil } }
 
     func start() {
         worker.async { [weak self] in
@@ -169,21 +206,22 @@ final class DownloadsWatcher {
     }
 
     private func list() -> [URL]? {
-        try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: [.fileSizeKey], options: [.skipsHiddenFiles])
+        try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: [.fileSizeKey, .isDirectoryKey], options: [.skipsHiddenFiles])
     }
 
-    private func schedule() {
+    private func schedule(after delay: TimeInterval = 1.2) {
         pending?.cancel()
         let item = DispatchWorkItem { [weak self] in self?.scan() }
         pending = item
-        worker.asyncAfter(deadline: .now() + 1.2, execute: item)
+        worker.asyncAfter(deadline: .now() + delay, execute: item)
     }
 
-    private static func size(_ url: URL) -> Int {
-        (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
-    }
+    /// Sizes seen on the previous scan for files that have not settled yet, and how many scans they have had.
+    private var watching: [String: (size: Int, tries: Int)] = [:]
+    private static let maxTries = 5
 
     private func scan() {
+        pending = nil
         guard let files = list() else { return }
         let names = Set(files.map(\.lastPathComponent))
         guard let known else {
@@ -196,15 +234,28 @@ final class DownloadsWatcher {
             return !Self.partial.contains { names.contains("\(name).\($0)") }
         }
         var settled: [URL] = []
+        var waiting: [String: (size: Int, tries: Int)] = [:]
         for url in fresh {
-            let first = Self.size(url)
-            Thread.sleep(forTimeInterval: 1)
-            if first > 0, Self.size(url) == first { settled.append(url) }
+            let name = url.lastPathComponent
+            let values = try? url.resourceValues(forKeys: [.fileSizeKey, .isDirectoryKey])
+            if values?.isDirectory == true {
+                settled.append(url)
+                continue
+            }
+            let size = values?.fileSize ?? 0
+            let previous = watching[name]
+            if let previous, size > 0, previous.size == size {
+                settled.append(url)
+            } else if (previous?.tries ?? 0) + 1 < Self.maxTries {
+                waiting[name] = (size, (previous?.tries ?? 0) + 1)
+            }
+            // Otherwise give up quietly: an empty or ever-growing file is not a finished download.
         }
-        self.known = names.subtracting(fresh.filter { !settled.contains($0) }.map(\.lastPathComponent))
+        watching = waiting
+        self.known = names.subtracting(waiting.keys)
         for url in settled {
             DispatchQueue.main.async { self.onFinished(url) }
         }
-        if settled.count < fresh.count { schedule() }
+        if !waiting.isEmpty { schedule(after: 1) }
     }
 }

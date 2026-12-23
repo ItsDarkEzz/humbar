@@ -356,6 +356,20 @@ enum SelfTest {
         HermesHooks.file = realHermes
         try? FileManager.default.removeItem(at: folder)
 
+        let downloads = FileManager.default.temporaryDirectory.appendingPathComponent("isle-downloads-\(UUID().uuidString)")
+        try? FileManager.default.createDirectory(at: downloads, withIntermediateDirectories: true)
+        var finished: [String] = []
+        let watcher = DownloadsWatcher(folder: downloads) { finished.append($0.lastPathComponent) }
+        watcher.start()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.3))
+        try? FileManager.default.createDirectory(at: downloads.appendingPathComponent("album"), withIntermediateDirectories: true)
+        FileManager.default.createFile(atPath: downloads.appendingPathComponent("empty.txt").path, contents: Data())
+        FileManager.default.createFile(atPath: downloads.appendingPathComponent("photo.png").path, contents: Data(repeating: 1, count: 2048))
+        RunLoop.main.run(until: Date().addingTimeInterval(8))
+        check(finished.sorted() == ["album", "photo.png"], "Downloads reports a new folder and a finished file, not an empty one")
+        check(watcher.idle, "Downloads stops rescanning a file that never fills")
+        try? FileManager.default.removeItem(at: downloads)
+
         let request = HTTPRequest(Data("POST /hook HTTP/1.1\r\nX-Humbar-Token: t\r\nContent-Length: 2\r\n\r\n{}".utf8))
         check(request?.headers["x-humbar-token"] == "t" && request?.body == Data("{}".utf8), "HTTP parser reads headers and body")
         check(HTTPRequest(Data("POST /hook HTTP/1.1\r\nContent-Length: 10\r\n\r\n{}".utf8)) == nil, "HTTP parser waits for the full body")

@@ -107,15 +107,32 @@ enum Sections {
 
     private static var announced = Set<String>()
 
+    private struct Upcoming { let id: String; let title: String; let start: Date }
+    private static var upcoming: [Upcoming] = []
+    private static var upcomingUntil = Date.distantPast
+    private static var storeObserver: NSObjectProtocol?
+
+    /// Runs every 30 s, so it reads a one-hour cache; EventKit is asked again only hourly or when a calendar changes.
     static func checkUpcoming(_ model: IslandModel) {
         guard Preferences.alert("calendar"), EKEventStore.authorizationStatus(for: .event) == .fullAccess else { return }
         let now = Date()
-        let predicate = store.predicateForEvents(withStart: now.addingTimeInterval(-60), end: now.addingTimeInterval(5 * 60), calendars: nil)
-        for event in store.events(matching: predicate) where !event.isAllDay && event.startDate >= now.addingTimeInterval(-60) {
-            let id = (event.eventIdentifier ?? event.title ?? "") + "\(event.startDate.timeIntervalSince1970)"
-            guard announced.insert(id).inserted else { continue }
-            let minutes = max(0, Int((event.startDate.timeIntervalSince(now) / 60).rounded()))
-            model.show(.eventSoon(title: event.title ?? "Событие", minutes: minutes), for: 6)
+        if storeObserver == nil {
+            storeObserver = NotificationCenter.default.addObserver(forName: .EKEventStoreChanged, object: store, queue: .main) { _ in
+                MainActor.assumeIsolated { upcomingUntil = .distantPast }
+            }
+        }
+        if now.addingTimeInterval(5 * 60) > upcomingUntil {
+            let until = now.addingTimeInterval(65 * 60)
+            let predicate = store.predicateForEvents(withStart: now.addingTimeInterval(-60), end: until, calendars: nil)
+            upcoming = store.events(matching: predicate).filter { !$0.isAllDay }.map {
+                Upcoming(id: ($0.eventIdentifier ?? $0.title ?? "") + "\($0.startDate.timeIntervalSince1970)", title: $0.title ?? "Событие", start: $0.startDate)
+            }
+            upcomingUntil = until
+        }
+        for event in upcoming where event.start >= now.addingTimeInterval(-60) && event.start <= now.addingTimeInterval(5 * 60) {
+            guard announced.insert(event.id).inserted else { continue }
+            let minutes = max(0, Int((event.start.timeIntervalSince(now) / 60).rounded()))
+            model.show(.eventSoon(title: event.title, minutes: minutes), for: 6)
             return
         }
     }
